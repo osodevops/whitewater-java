@@ -323,4 +323,125 @@ public final class Wire {
                 node.path("pinned_seq").asLong(),
                 node.path("served_by").asText());
     }
+
+    public static byte[] encodeAppendPage(
+            String writer, long sessionEpoch, boolean useCompression,
+            List<dev.whitewater.Writer.Record> records) {
+        byte[] writerBytes = writer.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        int est = 4;
+        for (var r : records) {
+            est += 48 + writerBytes.length
+                    + (r.key() == null ? 0 : r.key().length)
+                    + (r.payload() == null ? 0 : r.payload().length);
+        }
+        java.nio.ByteBuffer page = java.nio.ByteBuffer.allocate(est + records.size() * 64);
+        page.putInt(records.size());
+        java.util.zip.CRC32 crc = new java.util.zip.CRC32();
+        for (var r : records) {
+            UUID reqId = r.requestId() == null ? UUID.randomUUID() : r.requestId();
+            byte[] key = r.key() == null ? new byte[0] : r.key();
+            byte[] payload = r.payload() == null ? new byte[0] : r.payload();
+            var meta = r.metadata() == null ? Map.<String, byte[]>of() : r.metadata();
+            int metaBytes = 2;
+            for (var e : meta.entrySet()) {
+                metaBytes += 6 + e.getKey().getBytes(java.nio.charset.StandardCharsets.UTF_8).length
+                        + (e.getValue() == null ? 0 : e.getValue().length);
+            }
+            boolean hasTime = r.eventTimeNs() != null;
+            int bodyLen = 4 + 2 + writerBytes.length + 16 + 8 + 1 + (hasTime ? 8 : 0)
+                    + 4 + key.length + 4 + payload.length + metaBytes;
+            if (page.remaining() < bodyLen + 8) {
+                java.nio.ByteBuffer grown = java.nio.ByteBuffer.allocate(
+                        Math.max(page.capacity() * 2, page.position() + bodyLen + 8));
+                page.flip();
+                grown.put(page);
+                page = grown;
+            }
+            page.putInt(bodyLen);
+            int bodyStart = page.position();
+            page.put((byte) 'F').put((byte) 'S').put((byte) 'A').put((byte) '1');
+            page.putShort((short) writerBytes.length);
+            page.put(writerBytes);
+            page.putLong(reqId.getMostSignificantBits());
+            page.putLong(reqId.getLeastSignificantBits());
+            page.putLong(sessionEpoch);
+            int flags = (hasTime ? 1 : 0) | (useCompression ? 2 : 0);
+            page.put((byte) flags);
+            if (hasTime) {
+                page.putLong(r.eventTimeNs());
+            }
+            page.putInt(key.length);
+            page.put(key);
+            page.putInt(payload.length);
+            page.put(payload);
+            page.putShort((short) meta.size());
+            for (var e : meta.entrySet()) {
+                byte[] k = e.getKey().getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                byte[] v = e.getValue() == null ? new byte[0] : e.getValue();
+                page.putShort((short) k.length);
+                page.putInt(v.length);
+                page.put(k);
+                page.put(v);
+            }
+            int bodyEnd = page.position();
+            crc.reset();
+            crc.update(page.array(), bodyStart, bodyEnd - bodyStart);
+            page.putInt((int) crc.getValue());
+        }
+        return Arrays.copyOf(page.array(), page.position());
+    }
+
+    public static TemporaryFetchPage decodeFramePage(byte[] bytes) {
+        java.nio.ByteBuffer le = java.nio.ByteBuffer.wrap(bytes).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        int count = le.getInt();
+        int nextLen = le.getInt();
+        String nextStr = "";
+        if (nextLen > 0) {
+            byte[] nextBytes = new byte[nextLen];
+            le.get(nextBytes);
+            nextStr = new String(nextBytes, java.nio.charset.StandardCharsets.UTF_8);
+        }
+        List<FeedRecord> out = new ArrayList<>(Math.max(0, count));
+        for (int i = 0; i < count; i++) {
+            int curLen = le.getInt();
+            byte[] curBytes = new byte[curLen];
+            le.get(curBytes);
+            String cur = new String(curBytes, java.nio.charset.StandardCharsets.UTF_8);
+            int frameLen = le.getInt();
+            int frameStart = le.position();
+            java.nio.ByteBuffer be = java.nio.ByteBuffer.wrap(bytes, frameStart, frameLen)
+                    .order(java.nio.ByteOrder.BIG_ENDIAN);
+            int bodyLen = be.getInt();
+            be.position(frameStart + 4 + 4); // skip magic FSR2
+            UUID msgId = new UUID(be.getLong(), be.getLong());
+            UUID prodId = new UUID(be.getLong(), be.getLong());
+            long seq = be.getLong();
+            long eventTimeNs = be.getLong();
+            long ingestTimeNs = be.getLong();
+            int keyLen = be.getInt();
+            int valLen = be.getInt();
+            int metaCount = Short.toUnsignedInt(be.getShort());
+            byte[] key = new byte[keyLen];
+            be.get(key);
+            byte[] val = new byte[valLen];
+            be.get(val);
+            Map<String, byte[]> meta = metaCount == 0 ? Map.of() : new LinkedHashMap<>();
+            for (int m = 0; m < metaCount; m++) {
+                int nLen = Short.toUnsignedInt(be.getShort());
+                int vLen = be.getInt();
+                byte[] nb = new byte[nLen];
+                be.get(nb);
+                byte[] vb = new byte[vLen];
+                be.get(vb);
+                meta.put(new String(nb, java.nio.charset.StandardCharsets.UTF_8), vb);
+            }
+            out.add(new FeedRecord(
+                    Cursor.of(cur), msgId, prodId, seq, eventTimeNs, ingestTimeNs,
+                    key, val, metaCount == 0 ? meta : Map.copyOf(meta)));
+            le.position(frameStart + frameLen);
+        }
+        return new TemporaryFetchPage(
+                List.copyOf(out),
+                nextStr.isEmpty() ? null : Cursor.of(nextStr));
+    }
 }

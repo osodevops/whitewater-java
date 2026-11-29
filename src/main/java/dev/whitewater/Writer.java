@@ -75,6 +75,7 @@ public final class Writer {
     private volatile long sessionEpoch;
     private volatile boolean sessionOpen;
     private boolean compression;
+    private boolean binaryAppends;
 
     Writer(Transport transport, Executor executor, String writer) {
         this.transport = transport;
@@ -137,6 +138,12 @@ public final class Writer {
         return this;
     }
 
+    /** Opt into binary FSA1 append frames on appendBatch. */
+    public Writer binaryAppends() {
+        this.binaryAppends = true;
+        return this;
+    }
+
     /** Append one record; request identity and event time auto-generate. */
     public AppendResult append(byte[] key, byte[] payload) {
         return append(new Record(key, payload));
@@ -172,6 +179,13 @@ public final class Writer {
             }
         }
         ensureOpen();
+        if (binaryAppends) {
+            byte[] page = Wire.encodeAppendPage(writer, sessionEpoch, compression, records);
+            JsonNode response = transport.postBinary("/v1/writers/append-batch", page);
+            List<AppendResult> results = new java.util.ArrayList<>(response.path("results").size());
+            response.path("results").forEach(node -> results.add(Wire.appendResult(node)));
+            return new BatchResult(List.copyOf(results), Wire.feedback(response.path("feedback")));
+        }
         var array = Transport.json().createArrayNode();
         for (Record record : records) {
             UUID requestId = record.requestId() == null ? UUID.randomUUID() : record.requestId();

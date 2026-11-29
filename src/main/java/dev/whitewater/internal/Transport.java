@@ -45,6 +45,7 @@ public final class Transport {
         this.endpoints = List.copyOf(endpoints);
         this.apiKey = apiKey;
         this.http = HttpClient.newBuilder()
+                .version(HttpClient.Version.HTTP_1_1)
                 .connectTimeout(timeout)
                 .build();
     }
@@ -76,6 +77,39 @@ public final class Transport {
                 throw new IllegalStateException("request serialization failed", e);
             }
         });
+    }
+
+    public JsonNode postBinary(String path, byte[] body) {
+        return roundTrip(() -> HttpRequest.newBuilder(endpoint().resolve(path))
+                .POST(HttpRequest.BodyPublishers.ofByteArray(body))
+                .header("authorization", "Bearer " + apiKey)
+                .header("content-type", "application/vnd.whitewater.frames")
+                .header("accept", "application/json")
+                .timeout(Duration.ofSeconds(60))
+                .build());
+    }
+
+    public byte[] postFramePage(String path, JsonNode body) {
+        try {
+            HttpRequest request = HttpRequest.newBuilder(endpoint().resolve(path))
+                    .POST(HttpRequest.BodyPublishers.ofByteArray(JSON.writeValueAsBytes(body)))
+                    .header("authorization", "Bearer " + apiKey)
+                    .header("content-type", "application/json")
+                    .header("accept", "application/vnd.whitewater.frames")
+                    .timeout(Duration.ofSeconds(60))
+                    .build();
+            HttpResponse<byte[]> response = http.send(request, HttpResponse.BodyHandlers.ofByteArray());
+            if (response.statusCode() / 100 == 2) {
+                return response.body();
+            }
+            throw mapError(response.statusCode(), parse(response.body()));
+        } catch (IOException e) {
+            throw new WhitewaterException.Unavailable(0, null,
+                    "Node unreachable: " + e.getMessage());
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new WhitewaterException.Unavailable(0, null, "interrupted while awaiting response");
+        }
     }
 
     /** One HTTP exchange as status + parsed body, without error mapping. */

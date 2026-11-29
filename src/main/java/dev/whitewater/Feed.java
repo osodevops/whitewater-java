@@ -136,6 +136,13 @@ public final class Feed<K, V> implements ScopedRef {
         return fetch(TemporaryFetchOptions.page(after, limit));
     }
 
+    public FeedPage<K, V> fetchBinary(Cursor after, int limit) {
+        var page = feedOps.temporaryFetchBinary(name, after, limit);
+        return new FeedPage<>(
+                page.records().stream().map(this::decode).toList(),
+                page.nextCursor());
+    }
+
     /**
      * Bulk-read committed history once, from {@code start}, delivering
      * each decoded page to {@code sink} until the frontier is drained.

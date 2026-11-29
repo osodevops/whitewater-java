@@ -1,42 +1,39 @@
+import dev.whitewater.Domain;
 import dev.whitewater.Feed;
 import dev.whitewater.FeedWriter;
 import dev.whitewater.WhitewaterClient;
+import dev.whitewater.Writer;
 import dev.whitewater.model.Cursor;
 import dev.whitewater.model.FeedEvent;
+import dev.whitewater.schema.SchemaCompatibility;
+import dev.whitewater.schema.SchemaTarget;
+import dev.whitewater.schema.SchemaType;
 
+import java.math.BigInteger;
 import java.net.URI;
+import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.atomic.AtomicLong;
 
-/**
- * Ad-hoc throughput/latency benchmark through the Java SDK — the Java
- * counterpart to scripts/bench-feed.py and scripts/bench-kafka.py in the
- * whitewater repository, so the same workload is comparable end-to-end:
- * Whitewater wire protocol vs Java SDK overhead vs Kafka's client path.
- *
- * <p>Run it against a live Riverbed (defaults match bench-feed.py's
- * whitewater-bench fixture on 7771-7773):
- *
- * <pre>{@code
- * mvn -q package
- * javac -cp target/classes:$(cat target/cp.txt) -d target/examples examples/BenchFeed.java
- * java -cp "target/examples;target/classes;$(cat target/cp.txt)" BenchFeed
- * }</pre>
- *
- * <p>Env knobs mirror the Python drivers: WHITEWATER_ENDPOINTS (csv),
- * WHITEWATER_API_KEY, BENCH_RECORDS, BENCH_BYTES, BENCH_WRITERS,
- * BENCH_BATCH, BENCH_MODE (write|read|all). Prints BENCH_RESULT {json}
- * lines under the shared metric contract.
- */
 public class BenchFeed {
 
     static int envInt(String name, int fallback) {
         String value = System.getenv(name);
         return value == null || value.isBlank() ? fallback : Integer.parseInt(value.trim());
+    }
+
+    static String envStr(String name, String fallback) {
+        String value = System.getenv(name);
+        return value == null || value.isBlank() ? fallback : value.trim();
     }
 
     static List<URI> endpoints() {
@@ -52,18 +49,50 @@ public class BenchFeed {
                 .toList();
     }
 
-    /** Shared JSON result contract with the Python/Kafka drivers. */
+    static void preSplit(URI endpoint, String apiKey, String feed, int ranges) throws Exception {
+        BigInteger two128 = BigInteger.ONE.shiftLeft(128);
+        var http = java.net.http.HttpClient.newHttpClient();
+        for (int index = 1; index < ranges; index++) {
+            String token = String.format("%032x",
+                    two128.multiply(BigInteger.valueOf(index))
+                            .divide(BigInteger.valueOf(ranges)));
+            String body = String.format(
+                    "{\"request_id\":\"%s\",\"feed\":\"%s\",\"split_at\":\"%s\"}",
+                    UUID.randomUUID(), feed, token);
+            var req = java.net.http.HttpRequest.newBuilder(endpoint.resolve("/v1/admin/ranges/split"))
+                    .POST(java.net.http.HttpRequest.BodyPublishers.ofString(body))
+                    .header("authorization", "Bearer " + apiKey)
+                    .header("content-type", "application/json")
+                    .build();
+            var resp = http.send(req, java.net.http.HttpResponse.BodyHandlers.ofString());
+            if (resp.statusCode() != 200 || !resp.body().contains("\"activated\"")) {
+                throw new IllegalStateException("pre-split failed: " + resp.body());
+            }
+        }
+    }
+
+    static byte[] buildSchemaPayload(int bytes) {
+        String prefix = "{\"id\":\"ord-000001\",\"amount\":125.5,\"currency\":\"EUR\",\"pad\":\"";
+        String suffix = "\"}";
+        int padLen = Math.max(0, bytes - prefix.length() - suffix.length());
+        StringBuilder sb = new StringBuilder(bytes);
+        sb.append(prefix);
+        for (int i = 0; i < padLen; i++) sb.append('a');
+        sb.append(suffix);
+        return sb.toString().getBytes(StandardCharsets.UTF_8);
+    }
+
     static String resultJson(
             String mode, long records, int bytesPerRecord, double seconds,
-            List<Long> latencyNanos, int writers, int batch) {
+            List<Long> latencyNanos, int writers, int batch, boolean schema) {
         double recordsPerSec = seconds > 0 ? records / seconds : 0;
-        double mibPerSec = seconds > 0 ? records * bytesPerRecord / seconds / 1048576.0 : 0;
+        double mibPerSec = seconds > 0 ? records * (double) bytesPerRecord / seconds / 1048576.0 : 0;
         var json = new StringBuilder(String.format(
                 java.util.Locale.ROOT,
                 "{\"system\":\"whitewater-java\",\"mode\":\"%s\",\"records\":%d,"
-                        + "\"bytes_per_record\":%d,\"seconds\":%.3f,"
+                        + "\"record_bytes\":%d,\"schema\":%s,\"seconds\":%.3f,"
                         + "\"records_per_sec\":%.1f,\"mib_per_sec\":%.2f",
-                mode, records, bytesPerRecord, seconds, recordsPerSec, mibPerSec));
+                mode, records, bytesPerRecord, schema, seconds, recordsPerSec, mibPerSec));
         if (!latencyNanos.isEmpty()) {
             var ordered = new ArrayList<>(latencyNanos);
             Collections.sort(ordered);
@@ -72,11 +101,8 @@ public class BenchFeed {
                             Math.max(0, Math.round(q * (ordered.size() - 1))))) / 1e6;
             json.append(String.format(
                     java.util.Locale.ROOT,
-                    ",\"count\":%d,\"min_ms\":%.3f,\"p50_ms\":%.3f,\"p95_ms\":%.3f,"
-                            + "\"p99_ms\":%.3f,\"max_ms\":%.3f",
-                    ordered.size(), ordered.get(0) / 1e6, pct.apply(0.50),
-                    pct.apply(0.95), pct.apply(0.99),
-                    ordered.get(ordered.size() - 1) / 1e6));
+                    ",\"p50_ms\":%.2f,\"p95_ms\":%.2f,\"p99_ms\":%.2f",
+                    pct.apply(0.50), pct.apply(0.95), pct.apply(0.99)));
         }
         if (writers > 0) {
             json.append(String.format(java.util.Locale.ROOT,
@@ -84,87 +110,117 @@ public class BenchFeed {
         }
         return json.append('}').toString();
     }
-
     public static void main(String[] args) throws Exception {
         int records = envInt("BENCH_RECORDS", 2000);
         int bytes = envInt("BENCH_BYTES", 1024);
         int writers = envInt("BENCH_WRITERS", 4);
-        int batch = Math.max(1, envInt("BENCH_BATCH", 50));
-        String mode = System.getenv().getOrDefault("BENCH_MODE", "all");
+        int batch = Math.max(1, envInt("BENCH_BATCH", 512));
+        int ranges = Math.max(1, envInt("BENCH_RANGES", 1));
+        int inFlight = Math.max(1, envInt("BENCH_IN_FLIGHT", 5));
+        int pageLimit = Math.max(1, envInt("BENCH_PAGE_LIMIT", 16384));
+        boolean useSchema = envInt("BENCH_SCHEMA", 0) != 0;
+        boolean binaryWrites = "binary".equalsIgnoreCase(envStr("BENCH_WRITE_FORMAT", "binary"));
+        boolean binaryReads = "binary".equalsIgnoreCase(envStr("BENCH_READ_FORMAT", "binary"));
+        String mode = envStr("BENCH_MODE", "all");
 
         var client = WhitewaterClient.builder()
                 .endpoints(endpoints().toArray(URI[]::new))
-                .apiKey(System.getenv().getOrDefault(
-                        "WHITEWATER_API_KEY", "whitewater-local-development-admin-key"))
+                .apiKey(envStr("WHITEWATER_API_KEY", "whitewater-local-development-admin-key"))
                 .build();
 
         String suffix = String.valueOf(System.currentTimeMillis());
-        String domain = "jbench" + suffix.substring(suffix.length() - 10);
-        var d = client.createDomain(domain);
+        String domainName = "jbench" + suffix.substring(suffix.length() - 10);
+        Domain d = client.createDomain(domainName);
         d.createFeed("events");
-        Feed<String, byte[]> feed = d.feed("events", byte[].class);
+        String fullFeed = domainName + ".events";
+        if (ranges > 1) {
+            preSplit(endpoints().get(0), envStr("WHITEWATER_API_KEY", "whitewater-local-development-admin-key"), fullFeed, ranges);
+        }
+        if (useSchema) {
+            String schemaDef = "{\"type\":\"object\",\"required\":[\"id\",\"amount\",\"currency\",\"pad\"],"
+                    + "\"properties\":{\"id\":{\"type\":\"string\",\"minLength\":3},"
+                    + "\"amount\":{\"type\":\"number\",\"minimum\":0},"
+                    + "\"currency\":{\"type\":\"string\",\"minLength\":3},"
+                    + "\"pad\":{\"type\":\"string\"}},\"additionalProperties\":false}";
+            d.updateSchema("events", schemaDef, SchemaTarget.MESSAGE, SchemaType.JSON, SchemaCompatibility.BACKWARD);
+            client.schemas().setCacheTtl(Duration.ofSeconds(60));
+        }
 
-        byte[] payload = new byte[bytes];
-        for (int i = 0; i < bytes; i++) {
-            payload[i] = (byte) ('a' + i % 26);
+        Feed<String, byte[]> feed = d.feed("events", byte[].class);
+        byte[] payload = useSchema ? buildSchemaPayload(bytes) : new byte[bytes];
+        if (!useSchema) {
+            Arrays.fill(payload, (byte) 0xAB);
         }
 
         if (mode.equals("write") || mode.equals("all")) {
-            // One Writer per thread: a Writer's record sequence is ordered,
-            // so concurrent producers keep disjoint shares and keyspaces.
             var latencies = new ConcurrentLinkedQueue<Long>();
-            var errors = new CopyOnWriteArrayList<Exception>();
-            var acknowledged = new java.util.concurrent.atomic.AtomicLong();
-            var refused = new java.util.concurrent.atomic.AtomicLong();
-            int attempts = envInt("BENCH_BATCH_ATTEMPTS", 8);
-            var threads = new ArrayList<Thread>();
+            var errors = new CopyOnWriteArrayList<Throwable>();
+            var acknowledged = new AtomicLong();
+            var refused = new AtomicLong();
             int per = records / writers, extra = records % writers;
+            var writerHandles = new ArrayList<Writer>(writers);
+            for (int w = 0; w < writers; w++) {
+                FeedWriter<String, byte[]> fw = feed.writer("benchw" + w);
+                Writer raw = fw.raw();
+                if (binaryWrites) {
+                    raw.binaryAppends();
+                }
+                raw.reopen();
+                writerHandles.add(raw);
+                fw.close();
+            }
+            var ioPool = java.util.concurrent.Executors.newFixedThreadPool(writers * inFlight);
+            var threads = new ArrayList<Thread>();
             long started = System.nanoTime();
             for (int w = 0; w < writers; w++) {
-                int share = per + (w < extra ? 1 : 0);
-                long offset = (long) w * records;
-                FeedWriter<String, byte[]> writer = feed.writer("benchw" + w);
+                final int share = per + (w < extra ? 1 : 0);
+                final long offset = (long) w * records;
+                final Writer rawWriter = writerHandles.get(w);
                 Thread thread = new Thread(() -> {
+                    Semaphore sem = new Semaphore(inFlight);
+                    List<CompletableFuture<Void>> futures = new ArrayList<>();
                     for (int sent = 0; sent < share; ) {
                         int take = Math.min(batch, share - sent);
-                        // Events are built once per attempt set — pinned
-                        // request_ids make a retry after an ambiguous
-                        // failure deduplicate server-side.
-                        var events = new ArrayList<FeedEvent<String, byte[]>>(take);
+                        var batchRecs = new ArrayList<Writer.Record>(take);
                         for (int i = 0; i < take; i++) {
-                            events.add(new FeedEvent<>(
-                                    String.format("key-%012d", offset + sent + i), payload));
-                        }
-                        boolean acked = false;
-                        for (int attempt = 0; attempt < attempts && !acked; attempt++) {
-                            long t0 = System.nanoTime();
-                            try {
-                                if (take > 1) {
-                                    writer.appendBatch(events);
-                                } else {
-                                    writer.append(events.get(0));
-                                }
-                                acked = true;
-                            } catch (Exception error) {
-                                if (attempt == attempts - 1) {
-                                    errors.add(error);
-                                }
-                                try {
-                                    Thread.sleep(1000);
-                                } catch (InterruptedException interrupted) {
-                                    Thread.currentThread().interrupt();
-                                    return;
-                                }
-                            } finally {
-                                latencies.add(System.nanoTime() - t0);
-                            }
-                        }
-                        if (acked) {
-                            acknowledged.addAndGet(take);
-                        } else {
-                            refused.addAndGet(take);
+                            long idx = offset + sent + i;
+                            byte[] keyBytes = String.format("key-%012d", idx).getBytes(StandardCharsets.UTF_8);
+                            batchRecs.add(new Writer.Record(
+                                    UUID.randomUUID(), keyBytes, payload,
+                                    1_700_000_000_000_000_000L + idx, null));
                         }
                         sent += take;
+                        sem.acquireUninterruptibly();
+                        long t0 = System.nanoTime();
+                        CompletableFuture<Void> fut = CompletableFuture.runAsync(() -> {
+                            try {
+                                boolean ok = false;
+                                for (int attempt = 0; attempt < 5 && !ok; attempt++) {
+                                    try {
+                                        rawWriter.appendBatch(batchRecs);
+                                        ok = true;
+                                    } catch (Exception ex) {
+                                        if (attempt == 4) {
+                                            errors.add(ex);
+                                        } else {
+                                            try { Thread.sleep(150); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); break; }
+                                        }
+                                    }
+                                }
+                                latencies.add(System.nanoTime() - t0);
+                                if (ok) {
+                                    acknowledged.addAndGet(take);
+                                } else {
+                                    refused.addAndGet(take);
+                                }
+                            } finally {
+                                sem.release();
+                            }
+                        }, ioPool);
+                        futures.add(fut);
+                    }
+                    for (var f : futures) {
+                        f.join();
                     }
                 });
                 thread.start();
@@ -173,23 +229,18 @@ public class BenchFeed {
             for (Thread thread : threads) {
                 thread.join();
             }
+            ioPool.shutdown();
             double seconds = (System.nanoTime() - started) / 1e9;
             long ackedRecords = acknowledged.get();
             String json = resultJson("write", ackedRecords, bytes, seconds,
-                    new ArrayList<>(latencies), writers, batch);
+                    new ArrayList<>(latencies), writers, batch, useSchema);
             json = json.substring(0, json.length() - 1) + String.format(
                     java.util.Locale.ROOT,
                     ",\"requested\":%d,\"refused\":%d,\"errors\":%d}",
                     records, refused.get(), errors.size());
             System.out.println("BENCH_RESULT " + json);
-            System.out.printf(java.util.Locale.ROOT,
-                    "  whitewater-java write: %,.0f records/s acked=%d refused=%d errors=%d%n",
-                    seconds > 0 ? ackedRecords / seconds : 0,
-                    ackedRecords, refused.get(), errors.size());
-            for (Exception error : errors) {
-                error.printStackTrace();
-            }
             if (!errors.isEmpty()) {
+                errors.get(0).printStackTrace();
                 throw new AssertionError("append errors during benchmark");
             }
         }
@@ -199,8 +250,8 @@ public class BenchFeed {
             long count = 0;
             long bytesRead = 0;
             Cursor cursor = null;
-            while (true) {
-                var page = feed.fetch(cursor, 1000);
+            while (count < records) {
+                var page = binaryReads ? feed.fetchBinary(cursor, pageLimit) : feed.fetch(cursor, pageLimit);
                 if (page.records().isEmpty()) {
                     break;
                 }
@@ -216,13 +267,11 @@ public class BenchFeed {
             double seconds = (System.nanoTime() - started) / 1e9;
             int perRecord = count > 0 ? (int) (bytesRead / count) : bytes;
             String json = resultJson("read", count, perRecord, seconds,
-                    List.of(), 0, 0);
+                    List.of(), 0, 0, useSchema);
             System.out.println("BENCH_RESULT " + json);
-            System.out.printf(java.util.Locale.ROOT,
-                    "  whitewater-java read: %,.0f records/s%n",
-                    seconds > 0 ? count / seconds : 0);
         }
 
+        client.close();
         System.out.println("BENCH PASSED");
     }
 }
