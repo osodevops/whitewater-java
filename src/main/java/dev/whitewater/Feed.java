@@ -311,4 +311,7 @@ public final class Feed<K, V> implements ScopedRef {
         var domain = name.contains(".") ? name.substring(0, name.indexOf('.')) : name;
         return relative.startsWith(domain + ".") ? relative : domain + "." + relative;
     }
+    public java.io.InputStream fetchBinaryStream(Cursor after, int limit) {
+        return feedOps.temporaryFetchBinaryStream(name, after, limit);
+    }
 }

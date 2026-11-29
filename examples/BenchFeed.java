@@ -336,39 +336,74 @@ public class BenchFeed {
         }
 
         if (mode.equals("read") || mode.equals("all")) {
+            var readPool = java.util.concurrent.Executors.newFixedThreadPool(8);
             long started = System.nanoTime();
             long count = 0;
             long bytesRead = 0;
             Cursor cursor = null;
             if (binaryReads) {
-                var decodeFutures = new ArrayList<CompletableFuture<long[]>>();
-                byte[] raw = feed.fetchBinaryRaw(null, pageLimit);
-                long fetchedPages = 0;
-                long maxPages = (records + pageLimit - 1) / pageLimit + 2;
-                while (raw != null && fetchedPages < maxPages) {
-                    fetchedPages++;
-                    Cursor nextCur = dev.whitewater.internal.Wire.peekFramePageNextCursor(raw);
-                    final byte[] pageBytes = raw;
+                record PageHeader(int count, Cursor nextCur, java.io.InputStream stream) {}
+                java.util.function.Function<Cursor, CompletableFuture<PageHeader>> startPage = cur ->
+                        CompletableFuture.supplyAsync(() -> {
+                            try {
+                                var in = feed.fetchBinaryStream(cur, pageLimit);
+                                byte[] hdr = in.readNBytes(8);
+                                if (hdr.length < 8) { in.close(); return new PageHeader(0, null, in); }
+                                var le = java.nio.ByteBuffer.wrap(hdr).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+                                int c = le.getInt();
+                                int nLen = le.getInt();
+                                if (c <= 0) { in.close(); return new PageHeader(0, null, in); }
+                                byte[] nb = nLen > 0 ? in.readNBytes(nLen) : new byte[0];
+                                Cursor nc = nb.length > 0 ? Cursor.of(new String(nb, StandardCharsets.ISO_8859_1)) : null;
+                                return new PageHeader(c, nc, in);
+                            } catch (Exception ex) {
+                                throw new RuntimeException(ex);
+                            }
+                        }, readPool);
+                var decodeFutures = new ArrayList<CompletableFuture<Long>>();
+                CompletableFuture<PageHeader> curFut = startPage.apply(null);
+                while (count < records && curFut != null) {
+                    PageHeader ph = curFut.join();
+                    if (ph.count() <= 0) break;
+                    CompletableFuture<PageHeader> nextFut = (ph.nextCur() != null && !ph.nextCur().equals(cursor) && (count + ph.count()) < records)
+                            ? startPage.apply(ph.nextCur()) : null;
+                    final int pc = ph.count();
+                    final var inStream = ph.stream();
                     decodeFutures.add(CompletableFuture.supplyAsync(() -> {
-                        var page = dev.whitewater.internal.Wire.decodeFramePage(pageBytes);
-                        long c = page.records().size();
-                        long b = 0;
-                        for (var rec : page.records()) {
-                            b += rec.payload() == null ? 0 : rec.payload().length;
+                        try (inStream) {
+                            byte[] tail = new byte[pc * (bytes + 180)];
+                            int filled = 0;
+                            while (filled < tail.length) {
+                                int n = inStream.read(tail, filled, tail.length - filled);
+                                if (n < 0) break;
+                                filled += n;
+                            }
+                            java.nio.ByteBuffer buf = java.nio.ByteBuffer.wrap(tail, 0, filled);
+                            int pos = 0;
+                            long b = 0;
+                            for (int i = 0; i < pc; i++) {
+                                buf.order(java.nio.ByteOrder.LITTLE_ENDIAN);
+                                int curLen = buf.getInt(pos);
+                                pos += 4 + curLen;
+                                int frameLen = buf.getInt(pos);
+                                pos += 4;
+                                buf.order(java.nio.ByteOrder.BIG_ENDIAN);
+                                b += Integer.toUnsignedLong(buf.getInt(pos + 68));
+                                pos += frameLen;
+                            }
+                            return b;
+                        } catch (Exception ex) {
+                            throw new RuntimeException(ex);
                         }
-                        return new long[]{c, b};
-                    }));
-                    if (nextCur == null || nextCur.equals(cursor) || fetchedPages * pageLimit >= records + pageLimit) {
-                        break;
-                    }
-                    cursor = nextCur;
-                    raw = feed.fetchBinaryRaw(cursor, pageLimit);
+                    }, readPool));
+                    count += pc;
+                    cursor = ph.nextCur();
+                    curFut = nextFut;
                 }
                 for (var df : decodeFutures) {
-                    long[] cb = df.join();
-                    count += cb[0];
-                    bytesRead += cb[1];
+                    bytesRead += df.join();
                 }
+                readPool.shutdown();
             } else {
                 while (count < records) {
                     var page = feed.fetch(cursor, pageLimit);

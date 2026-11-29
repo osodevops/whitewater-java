@@ -271,4 +271,27 @@ public final class Transport {
                     throw mapError(response.statusCode(), parse(response.body()));
                 });
     }
+    public java.io.InputStream postFramePageStream(String path, JsonNode body) {
+        try {
+            HttpRequest request = HttpRequest.newBuilder(endpoint().resolve(path))
+                    .POST(HttpRequest.BodyPublishers.ofByteArray(JSON.writeValueAsBytes(body)))
+                    .header("authorization", "Bearer " + apiKey)
+                    .header("content-type", "application/json")
+                    .header("accept", "application/vnd.whitewater.frames")
+                    .timeout(Duration.ofSeconds(60))
+                    .build();
+            HttpResponse<java.io.InputStream> response = http().send(request, HttpResponse.BodyHandlers.ofInputStream());
+            if (response.statusCode() / 100 == 2) {
+                return response.body();
+            }
+            byte[] errBytes = response.body().readAllBytes();
+            throw mapError(response.statusCode(), parse(errBytes));
+        } catch (IOException e) {
+            throw new WhitewaterException.Unavailable(0, null,
+                    "Node unreachable: " + e.getMessage());
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new WhitewaterException.Unavailable(0, null, "interrupted while awaiting response");
+        }
+    }
 }

@@ -190,4 +190,13 @@ public final class FeedClient {
     private static String encode(String value) {
         return URLEncoder.encode(value == null ? "" : value, StandardCharsets.UTF_8);
     }
+    public java.io.InputStream temporaryFetchBinaryStream(String feed, Cursor after, int limit) {
+        ObjectNode body = Transport.json().createObjectNode();
+        body.put("feed", feed);
+        if (after != null && after.value() != null) {
+            body.put("after", after.value());
+        }
+        body.put("limit", limit);
+        return transport.postFramePageStream("/v1/readers/temporary/fetch", body);
+    }
 }
