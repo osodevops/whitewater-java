@@ -136,11 +136,19 @@ public final class Feed<K, V> implements ScopedRef {
         return fetch(TemporaryFetchOptions.page(after, limit));
     }
 
-    public FeedPage<K, V> fetchBinary(Cursor after, int limit) {
-        var page = feedOps.temporaryFetchBinary(name, after, limit);
+    public byte[] fetchBinaryRaw(Cursor after, int limit) {
+        return feedOps.temporaryFetchBinaryRaw(name, after, limit);
+    }
+
+    public FeedPage<K, V> decodeBinaryRaw(byte[] raw) {
+        var page = dev.whitewater.internal.Wire.decodeFramePage(raw);
         return new FeedPage<>(
                 page.records().stream().map(this::decode).toList(),
                 page.nextCursor());
+    }
+
+    public FeedPage<K, V> fetchBinary(Cursor after, int limit) {
+        return decodeBinaryRaw(fetchBinaryRaw(after, limit));
     }
 
     /**

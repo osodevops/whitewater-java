@@ -74,6 +74,7 @@ public final class Writer {
     private final String writer;
     private volatile long sessionEpoch;
     private volatile boolean sessionOpen;
+    private volatile java.net.URI pinnedEndpoint;
     private boolean compression;
     private boolean binaryAppends;
 
@@ -105,8 +106,10 @@ public final class Writer {
         commands.addObject()
                 .put("command", "open_writer_session")
                 .put("writer", writer);
-        JsonNode epoch = transport.post("/v1/admin/commands", body)
+        java.net.URI target = transport.nextEndpoint();
+        JsonNode epoch = transport.postOn(target, "/v1/admin/commands", body)
                 .path("results").path(0).path("data").path("session_epoch");
+        this.pinnedEndpoint = target;
         if (!epoch.isNumber()) {
             throw new IllegalStateException(
                     "open_writer_session returned no session_epoch for " + writer);
@@ -174,17 +177,19 @@ public final class Writer {
     public BatchResult appendBatch(List<Record> records) {
         String feed = transport.schemaRegistry().feedForWriter(writer);
         if (feed != null) {
-            for (Record r : records) {
-                transport.schemaRegistry().validateResourceWrite(feed, r.key(), r.payload());
-            }
+            transport.schemaRegistry().validateResourceBatch(feed, records);
         }
         ensureOpen();
         if (binaryAppends) {
             byte[] page = Wire.encodeAppendPage(writer, sessionEpoch, compression, records);
-            JsonNode response = transport.postBinary("/v1/writers/append-batch", page);
-            List<AppendResult> results = new java.util.ArrayList<>(response.path("results").size());
-            response.path("results").forEach(node -> results.add(Wire.appendResult(node)));
-            return new BatchResult(List.copyOf(results), Wire.feedback(response.path("feedback")));
+            java.net.URI target = transport.nextEndpoint();
+            try {
+                return Wire.decodeBatchResult(transport.postBinaryFrames(target, "/v1/writers/append-batch", page));
+            } catch (WhitewaterException.Unavailable e) {
+                java.net.URI fallback = transport.nextEndpoint();
+                this.pinnedEndpoint = fallback;
+                return Wire.decodeBatchResult(transport.postBinaryFrames(fallback, "/v1/writers/append-batch", page));
+            }
         }
         var array = Transport.json().createArrayNode();
         for (Record record : records) {
@@ -206,5 +211,44 @@ public final class Writer {
 
     public CompletableFuture<AppendResult> appendAsync(byte[] key, byte[] payload) {
         return CompletableFuture.supplyAsync(() -> append(key, payload), executor);
+    }
+    public byte[] encodeBatch(List<Record> records) {
+        String feed = transport.schemaRegistry().feedForWriter(writer);
+        if (feed != null) {
+            transport.schemaRegistry().validateResourceBatch(feed, records);
+        }
+        ensureOpen();
+        return Wire.encodeAppendPage(writer, sessionEpoch, compression, records);
+    }
+
+    public BatchResult sendEncodedBatchOn(java.net.URI target, byte[] page) {
+        try {
+            return Wire.decodeBatchResult(transport.postBinaryFrames(target, "/v1/writers/append-batch", page));
+        } catch (WhitewaterException.Unavailable e) {
+            return Wire.decodeBatchResult(transport.postBinaryFrames(transport.nextEndpoint(), "/v1/writers/append-batch", page));
+        }
+    }
+
+    public CompletableFuture<BatchResult> sendEncodedBatchOnAsync(java.net.URI target, byte[] page) {
+        return transport.postBinaryFramesAsync(target, "/v1/writers/append-batch", page)
+                .thenApply(Wire::decodeBatchResult);
+    }
+
+    public CompletableFuture<BatchResult> sendEncodedBatchAsync(byte[] page) {
+        java.net.URI target = transport.nextEndpoint();
+        return transport.postBinaryFramesAsync(target, "/v1/writers/append-batch", page)
+                .thenApply(Wire::decodeBatchResult);
+    }
+
+    public CompletableFuture<BatchResult> appendBatchAsync(List<Record> records) {
+        String feed = transport.schemaRegistry().feedForWriter(writer);
+        if (feed != null) {
+            transport.schemaRegistry().validateResourceBatch(feed, records);
+        }
+        ensureOpen();
+        byte[] page = Wire.encodeAppendPage(writer, sessionEpoch, compression, records);
+        java.net.URI target = transport.nextEndpoint();
+        return transport.postBinaryFramesAsync(target, "/v1/writers/append-batch", page)
+                .thenApply(Wire::decodeBatchResult);
     }
 }

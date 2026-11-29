@@ -71,6 +71,79 @@ public class BenchFeed {
         }
     }
 
+    record RangeRoute(byte[] endExclusive, URI ownerUri) {}
+
+    static byte[] hexToBytes16(String hex) {
+        if (hex == null || hex.length() != 32) return null;
+        byte[] out = new byte[16];
+        for (int i = 0; i < 16; i++) {
+            out[i] = (byte) Integer.parseInt(hex.substring(i * 2, i * 2 + 2), 16);
+        }
+        return out;
+    }
+
+    static URI mapOwnerToEndpoint(String ownerId, List<URI> eps) {
+        if (ownerId != null) {
+            for (int i = 0; i < eps.size(); i++) {
+                String idxStr = String.valueOf(i + 1);
+                if (ownerId.endsWith("node" + idxStr) || ownerId.endsWith("-" + idxStr)) {
+                    return eps.get(i);
+                }
+            }
+        }
+        return eps.get(0);
+    }
+
+    static List<RangeRoute> resolveRangeRoutes(WhitewaterClient client, String fullFeed, List<URI> eps) {
+        var exec = client.wcl("INSPECT PLACEMENT FOR FEED " + fullFeed + ";");
+        var data = exec.results().get(0).data();
+        var routesNode = data.path("range_map").path("routes");
+        var assignsNode = data.path("range_assignments");
+        if (!routesNode.isArray() || routesNode.isEmpty()) {
+            URI ownerUri = mapOwnerToEndpoint(data.path("owner").asText(null), eps);
+            return List.of(new RangeRoute(null, ownerUri));
+        }
+        var ownerByRange = new java.util.HashMap<Long, URI>();
+        if (assignsNode.isArray()) {
+            for (var a : assignsNode) {
+                ownerByRange.put(a.path("range_id").asLong(),
+                        mapOwnerToEndpoint(a.path("owner").asText(null), eps));
+            }
+        }
+        var out = new ArrayList<RangeRoute>(routesNode.size());
+        for (var r : routesNode) {
+            long rId = r.path("range_id").asLong();
+            var endNode = r.path("bounds").path("end_exclusive");
+            byte[] endBytes = endNode.isTextual() ? hexToBytes16(endNode.asText()) : null;
+            URI ownerUri = ownerByRange.getOrDefault(rId, eps.get(0));
+            out.add(new RangeRoute(endBytes, ownerUri));
+        }
+        return out;
+    }
+
+    static int routeIndex(List<RangeRoute> routes, byte[] keyBytes) {
+        if (routes.size() <= 1) return 0;
+        byte[] token = dev.whitewater.internal.Wire.keyToken(keyBytes);
+        for (int i = 0; i < routes.size(); i++) {
+            byte[] end = routes.get(i).endExclusive();
+            if (end == null || Arrays.compareUnsigned(token, end) < 0) {
+                return i;
+            }
+        }
+        return routes.size() - 1;
+    }
+
+    static byte[] fastKey(long idx) {
+        byte[] out = new byte[16];
+        out[0] = 'k'; out[1] = 'e'; out[2] = 'y'; out[3] = '-';
+        long v = idx;
+        for (int i = 15; i >= 4; i--) {
+            out[i] = (byte) ('0' + (v % 10));
+            v /= 10;
+        }
+        return out;
+    }
+
     static byte[] buildSchemaPayload(int bytes) {
         String prefix = "{\"id\":\"ord-000001\",\"amount\":125.5,\"currency\":\"EUR\",\"pad\":\"";
         String suffix = "\"}";
@@ -130,9 +203,15 @@ public class BenchFeed {
 
         String suffix = String.valueOf(System.currentTimeMillis());
         String domainName = "jbench" + suffix.substring(suffix.length() - 10);
-        Domain d = client.createDomain(domainName);
-        d.createFeed("events");
         String fullFeed = domainName + ".events";
+        var script = new StringBuilder("CREATE DOMAIN ").append(domainName)
+                .append("; CREATE FEED ").append(fullFeed).append("; ");
+        for (int w = 0; w < writers; w++) {
+            script.append("CREATE WRITER ").append(domainName).append(".benchw").append(w)
+                    .append(" TO ").append(fullFeed).append("; ");
+        }
+        client.wcl(script.toString());
+        Domain d = client.domain(domainName);
         if (ranges > 1) {
             preSplit(endpoints().get(0), envStr("WHITEWATER_API_KEY", "whitewater-local-development-admin-key"), fullFeed, ranges);
         }
@@ -160,17 +239,17 @@ public class BenchFeed {
             int per = records / writers, extra = records % writers;
             var writerHandles = new ArrayList<Writer>(writers);
             for (int w = 0; w < writers; w++) {
-                FeedWriter<String, byte[]> fw = feed.writer("benchw" + w);
-                Writer raw = fw.raw();
+                Writer raw = d.openDeclaredWriter("benchw" + w, "events");
                 if (binaryWrites) {
                     raw.binaryAppends();
                 }
-                raw.reopen();
                 writerHandles.add(raw);
-                fw.close();
             }
+            client.schemas().hasActiveSchema(fullFeed);
+            Thread.sleep(300);
             var ioPool = java.util.concurrent.Executors.newFixedThreadPool(writers * inFlight);
             var threads = new ArrayList<Thread>();
+            final List<RangeRoute> routes = resolveRangeRoutes(client, fullFeed, endpoints());
             long started = System.nanoTime();
             for (int w = 0; w < writers; w++) {
                 final int share = per + (w < extra ? 1 : 0);
@@ -179,45 +258,56 @@ public class BenchFeed {
                 Thread thread = new Thread(() -> {
                     Semaphore sem = new Semaphore(inFlight);
                     List<CompletableFuture<Void>> futures = new ArrayList<>();
-                    for (int sent = 0; sent < share; ) {
-                        int take = Math.min(batch, share - sent);
-                        var batchRecs = new ArrayList<Writer.Record>(take);
-                        for (int i = 0; i < take; i++) {
-                            long idx = offset + sent + i;
-                            byte[] keyBytes = String.format("key-%012d", idx).getBytes(StandardCharsets.UTF_8);
-                            batchRecs.add(new Writer.Record(
-                                    UUID.randomUUID(), keyBytes, payload,
-                                    1_700_000_000_000_000_000L + idx, null));
-                        }
-                        sent += take;
+                    int numRoutes = routes.size();
+                    List<List<Writer.Record>> buckets = new ArrayList<>(numRoutes);
+                    for (int r = 0; r < numRoutes; r++) buckets.add(new ArrayList<>(batch));
+                    var tlr = java.util.concurrent.ThreadLocalRandom.current();
+                    java.util.function.BiConsumer<Integer, List<Writer.Record>> flushBucket = (rIdx, recs) -> {
+                        int count = recs.size();
+                        List<Writer.Record> copy = new ArrayList<>(recs);
+                        recs.clear();
+                        URI ownerUri = routes.get(rIdx).ownerUri();
                         sem.acquireUninterruptibly();
                         long t0 = System.nanoTime();
                         CompletableFuture<Void> fut = CompletableFuture.runAsync(() -> {
                             try {
+                                byte[] encodedPage = rawWriter.encodeBatch(copy);
                                 boolean ok = false;
                                 for (int attempt = 0; attempt < 5 && !ok; attempt++) {
                                     try {
-                                        rawWriter.appendBatch(batchRecs);
+                                        rawWriter.sendEncodedBatchOn(ownerUri, encodedPage);
                                         ok = true;
                                     } catch (Exception ex) {
                                         if (attempt == 4) {
                                             errors.add(ex);
                                         } else {
-                                            try { Thread.sleep(150); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); break; }
+                                            try { Thread.sleep(100); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); break; }
                                         }
                                     }
                                 }
                                 latencies.add(System.nanoTime() - t0);
                                 if (ok) {
-                                    acknowledged.addAndGet(take);
+                                    acknowledged.addAndGet(count);
                                 } else {
-                                    refused.addAndGet(take);
+                                    refused.addAndGet(count);
                                 }
                             } finally {
                                 sem.release();
                             }
                         }, ioPool);
                         futures.add(fut);
+                    };
+                    for (int i = 0; i < share; i++) {
+                        long idx = offset + i;
+                        byte[] keyBytes = fastKey(idx);
+                        int rIdx = routeIndex(routes, keyBytes);
+                        UUID reqId = new UUID((tlr.nextLong() & ~0xF000L) | 0x4000L, (tlr.nextLong() & ~(3L << 62)) | (2L << 62));
+                        List<Writer.Record> b = buckets.get(rIdx);
+                        b.add(new Writer.Record(reqId, keyBytes, payload, 1_700_000_000_000_000_000L + idx, null));
+                        if (b.size() >= batch) flushBucket.accept(rIdx, b);
+                    }
+                    for (int r = 0; r < numRoutes; r++) {
+                        if (!buckets.get(r).isEmpty()) flushBucket.accept(r, buckets.get(r));
                     }
                     for (var f : futures) {
                         f.join();
@@ -250,19 +340,50 @@ public class BenchFeed {
             long count = 0;
             long bytesRead = 0;
             Cursor cursor = null;
-            while (count < records) {
-                var page = binaryReads ? feed.fetchBinary(cursor, pageLimit) : feed.fetch(cursor, pageLimit);
-                if (page.records().isEmpty()) {
-                    break;
+            if (binaryReads) {
+                var decodeFutures = new ArrayList<CompletableFuture<long[]>>();
+                byte[] raw = feed.fetchBinaryRaw(null, pageLimit);
+                long fetchedPages = 0;
+                long maxPages = (records + pageLimit - 1) / pageLimit + 2;
+                while (raw != null && fetchedPages < maxPages) {
+                    fetchedPages++;
+                    Cursor nextCur = dev.whitewater.internal.Wire.peekFramePageNextCursor(raw);
+                    final byte[] pageBytes = raw;
+                    decodeFutures.add(CompletableFuture.supplyAsync(() -> {
+                        var page = dev.whitewater.internal.Wire.decodeFramePage(pageBytes);
+                        long c = page.records().size();
+                        long b = 0;
+                        for (var rec : page.records()) {
+                            b += rec.payload() == null ? 0 : rec.payload().length;
+                        }
+                        return new long[]{c, b};
+                    }));
+                    if (nextCur == null || nextCur.equals(cursor) || fetchedPages * pageLimit >= records + pageLimit) {
+                        break;
+                    }
+                    cursor = nextCur;
+                    raw = feed.fetchBinaryRaw(cursor, pageLimit);
                 }
-                count += page.records().size();
-                for (var message : page.records()) {
-                    bytesRead += message.value() == null ? 0 : message.value().length;
+                for (var df : decodeFutures) {
+                    long[] cb = df.join();
+                    count += cb[0];
+                    bytesRead += cb[1];
                 }
-                if (page.nextCursor() == null || page.nextCursor().equals(cursor)) {
-                    break;
+            } else {
+                while (count < records) {
+                    var page = feed.fetch(cursor, pageLimit);
+                    if (page.records().isEmpty()) {
+                        break;
+                    }
+                    count += page.records().size();
+                    for (var message : page.records()) {
+                        bytesRead += message.value() == null ? 0 : message.value().length;
+                    }
+                    if (page.nextCursor() == null || page.nextCursor().equals(cursor)) {
+                        break;
+                    }
+                    cursor = page.nextCursor();
                 }
-                cursor = page.nextCursor();
             }
             double seconds = (System.nanoTime() - started) / 1e9;
             int perRecord = count > 0 ? (int) (bytesRead / count) : bytes;

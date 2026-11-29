@@ -115,6 +115,39 @@ public final class SchemaRegistry {
         }
     }
 
+    public void validateResourceBatch(String resource, List<dev.whitewater.Writer.Record> records) {
+        if (resource == null || resource.isBlank() || records.isEmpty() || isReservedStoreName(resource)) {
+            return;
+        }
+        String normalized = SchemaTarget.normalizeResource(resource);
+        CachedSlot keySlot = resolveSlot(normalized, SchemaTarget.KEY);
+        CachedSlot msgSlot = resolveSlot(normalized, SchemaTarget.MESSAGE);
+        if (keySlot.entry() == null && msgSlot.entry() == null) {
+            return;
+        }
+        SchemaEngine.CompiledSchema keyCompiled = keySlot.compiled();
+        SchemaEngine.CompiledSchema msgCompiled = msgSlot.compiled();
+        for (dev.whitewater.Writer.Record r : records) {
+            List<String> keyErrs = (keyCompiled != null && r.key() != null && r.key().length > 0)
+                    ? keyCompiled.validatePayload(r.key()) : List.of();
+            List<String> msgErrs = (msgCompiled != null)
+                    ? msgCompiled.validatePayload(r.payload() == null ? new byte[0] : r.payload()) : List.of();
+            if (!keyErrs.isEmpty() || !msgErrs.isEmpty()) {
+                validateResourceWrite(resource, r.key(), r.payload());
+            }
+        }
+    }
+
+    public boolean hasActiveSchema(String resource) {
+        if (resource == null || resource.isBlank() || isReservedStoreName(resource)) {
+            return false;
+        }
+        String normalized = SchemaTarget.normalizeResource(resource);
+        CachedSlot keySlot = resolveSlot(normalized, SchemaTarget.KEY);
+        CachedSlot msgSlot = resolveSlot(normalized, SchemaTarget.MESSAGE);
+        return keySlot.entry() != null || msgSlot.entry() != null;
+    }
+
     private CachedSlot resolveSlot(String resource, SchemaTarget target) {
         String regKey = target.registryKey(resource);
         long now = System.nanoTime();
@@ -122,25 +155,31 @@ public final class SchemaRegistry {
         if (existing != null && (existing.entry() == null || now < existing.expiresAtNs())) {
             return existing;
         }
-        Optional<SchemaEntry> fetched = lookupDirect(resource, target);
-        if (fetched.isEmpty()) {
-            CachedSlot emptySlot = new CachedSlot(null, null, Long.MAX_VALUE);
-            slotCache.put(regKey, emptySlot);
-            return emptySlot;
+        synchronized (slotCache) {
+            existing = slotCache.get(regKey);
+            if (existing != null && (existing.entry() == null || now < existing.expiresAtNs())) {
+                return existing;
+            }
+            Optional<SchemaEntry> fetched = lookupDirect(resource, target);
+            if (fetched.isEmpty()) {
+                CachedSlot emptySlot = new CachedSlot(null, null, Long.MAX_VALUE);
+                slotCache.put(regKey, emptySlot);
+                return emptySlot;
+            }
+            SchemaEntry se = fetched.get();
+            if (existing != null && existing.entry() != null
+                    && existing.entry().version() == se.version()
+                    && existing.entry().definition().equals(se.definition())) {
+                CachedSlot renewed = new CachedSlot(se, existing.compiled(), now + cacheTtlNs);
+                slotCache.put(regKey, renewed);
+                return renewed;
+            }
+            SchemaEngine.CompiledSchema compiled =
+                    SchemaEngine.forType(se.type()).compile(se.definition());
+            CachedSlot freshSlot = new CachedSlot(se, compiled, now + cacheTtlNs);
+            slotCache.put(regKey, freshSlot);
+            return freshSlot;
         }
-        SchemaEntry se = fetched.get();
-        if (existing != null && existing.entry() != null
-                && existing.entry().version() == se.version()
-                && existing.entry().definition().equals(se.definition())) {
-            CachedSlot renewed = new CachedSlot(se, existing.compiled(), now + cacheTtlNs);
-            slotCache.put(regKey, renewed);
-            return renewed;
-        }
-        SchemaEngine.CompiledSchema compiled =
-                SchemaEngine.forType(se.type()).compile(se.definition());
-        CachedSlot freshSlot = new CachedSlot(se, compiled, now + cacheTtlNs);
-        slotCache.put(regKey, freshSlot);
-        return freshSlot;
     }
 
     /** Single lookup in {@code whitewater.schema.registry} for {@code <resource>|<target>}. */
@@ -167,6 +206,12 @@ public final class SchemaRegistry {
             return Optional.ofNullable(SchemaEntry.fromWire(regKey, payloadJson));
         } catch (WhitewaterException.Refused | WhitewaterException.Unavailable e) {
             String msg = String.valueOf(e.getMessage()).toLowerCase(Locale.ROOT);
+            if (msg.contains("statestore does not exist: " + STORE_NAME) || msg.contains("domain does not exist: whitewater")) {
+                CachedSlot emptySlot = new CachedSlot(null, null, Long.MAX_VALUE);
+                slotCache.put(SchemaTarget.KEY.registryKey(resource), emptySlot);
+                slotCache.put(SchemaTarget.MESSAGE.registryKey(resource), emptySlot);
+                return Optional.empty();
+            }
             if (msg.contains("does not exist") || msg.contains("not found") || msg.contains("no mutation-journal")) {
                 return Optional.empty();
             }

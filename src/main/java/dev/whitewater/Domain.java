@@ -909,4 +909,11 @@ public final class Domain {
             this.declaredSchemas = java.util.Map.copyOf(declaredSchemas);
         }
     }
+    public Writer openDeclaredWriter(String relative, String feed) {
+        String writerName = resolve(relative);
+        client.transport().schemaRegistry().registerWriterFeed(writerName, resolve(feed));
+        Writer w = client.writer(writerName);
+        w.reopen();
+        return w;
+    }
 }

@@ -109,14 +109,18 @@ public final class FeedClient {
         return temporaryFetch(feed, TemporaryFetchOptions.page(after, limit));
     }
 
-    public TemporaryFetchPage temporaryFetchBinary(String feed, Cursor after, int limit) {
+    public byte[] temporaryFetchBinaryRaw(String feed, Cursor after, int limit) {
         ObjectNode body = Transport.json().createObjectNode();
         body.put("feed", feed);
         if (after != null && after.value() != null) {
             body.put("after", after.value());
         }
         body.put("limit", limit);
-        return Wire.decodeFramePage(transport.postFramePage("/v1/readers/temporary/fetch", body));
+        return transport.postFramePage("/v1/readers/temporary/fetch", body);
+    }
+
+    public TemporaryFetchPage temporaryFetchBinary(String feed, Cursor after, int limit) {
+        return Wire.decodeFramePage(temporaryFetchBinaryRaw(feed, after, limit));
     }
 
     /**

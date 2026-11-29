@@ -125,11 +125,11 @@ final class JsonSchemaEngine implements SchemaEngine {
             if (payload == null || payload.length == 0) {
                 return List.of("payload is empty");
             }
-            String rawText = new String(payload, StandardCharsets.UTF_8);
             JsonNode instance;
             try {
-                instance = Transport.json().readTree(rawText);
+                instance = Transport.json().readTree(payload);
             } catch (IOException e) {
+                String rawText = new String(payload, StandardCharsets.UTF_8);
                 if (extractTypes(schemaRoot).contains("string")) {
                     instance = com.fasterxml.jackson.databind.node.TextNode.valueOf(rawText);
                 } else {
@@ -189,15 +189,13 @@ final class JsonSchemaEngine implements SchemaEngine {
                 }
             }
             JsonNode props = schema.get("properties");
-            Set<String> knownProps = new HashSet<>();
             if (props != null && props.isObject()) {
                 Iterator<Map.Entry<String, JsonNode>> it = props.fields();
                 while (it.hasNext()) {
                     Map.Entry<String, JsonNode> prop = it.next();
-                    knownProps.add(prop.getKey());
-                    if (instance.has(prop.getKey())) {
-                        validateInstance(rootSchema, prop.getValue(),
-                                instance.get(prop.getKey()), path + "." + prop.getKey(), issues);
+                    JsonNode child = instance.get(prop.getKey());
+                    if (child != null) {
+                        validateInstance(rootSchema, prop.getValue(), child, path, issues);
                     }
                 }
             }
@@ -206,7 +204,7 @@ final class JsonSchemaEngine implements SchemaEngine {
                 Iterator<String> fieldNames = instance.fieldNames();
                 while (fieldNames.hasNext()) {
                     String fn = fieldNames.next();
-                    if (!knownProps.contains(fn)) {
+                    if (props == null || !props.has(fn)) {
                         issues.add(path + ": unexpected additional property '" + fn + "'");
                     }
                 }

@@ -328,17 +328,31 @@ public final class Wire {
             String writer, long sessionEpoch, boolean useCompression,
             List<dev.whitewater.Writer.Record> records) {
         byte[] writerBytes = writer.getBytes(java.nio.charset.StandardCharsets.UTF_8);
-        int est = 4;
+        int exact = 4;
         for (var r : records) {
-            est += 48 + writerBytes.length
-                    + (r.key() == null ? 0 : r.key().length)
-                    + (r.payload() == null ? 0 : r.payload().length);
+            int kLen = r.key() == null ? 0 : r.key().length;
+            int pLen = r.payload() == null ? 0 : r.payload().length;
+            boolean hasTime = r.eventTimeNs() != null;
+            int metaBytes = 2;
+            if (r.metadata() != null && !r.metadata().isEmpty()) {
+                for (var e : r.metadata().entrySet()) {
+                    metaBytes += 6 + e.getKey().getBytes(java.nio.charset.StandardCharsets.UTF_8).length
+                            + (e.getValue() == null ? 0 : e.getValue().length);
+                }
+            }
+            int bodyLen = 4 + 2 + writerBytes.length + 16 + 8 + 1 + (hasTime ? 8 : 0)
+                    + 4 + kLen + 4 + pLen + metaBytes;
+            exact += 4 + bodyLen + 4;
         }
-        java.nio.ByteBuffer page = java.nio.ByteBuffer.allocate(est + records.size() * 64);
+        java.nio.ByteBuffer page = java.nio.ByteBuffer.allocate(exact);
         page.putInt(records.size());
         java.util.zip.CRC32 crc = new java.util.zip.CRC32();
         for (var r : records) {
-            UUID reqId = r.requestId() == null ? UUID.randomUUID() : r.requestId();
+            UUID reqId = r.requestId();
+            if (reqId == null) {
+                var tlr = java.util.concurrent.ThreadLocalRandom.current();
+                reqId = new UUID((tlr.nextLong() & ~0xF000L) | 0x4000L, (tlr.nextLong() & ~(3L << 62)) | (2L << 62));
+            }
             byte[] key = r.key() == null ? new byte[0] : r.key();
             byte[] payload = r.payload() == null ? new byte[0] : r.payload();
             var meta = r.metadata() == null ? Map.<String, byte[]>of() : r.metadata();
@@ -388,60 +402,166 @@ public final class Wire {
             crc.update(page.array(), bodyStart, bodyEnd - bodyStart);
             page.putInt((int) crc.getValue());
         }
-        return Arrays.copyOf(page.array(), page.position());
+        return page.position() == page.capacity() ? page.array() : Arrays.copyOf(page.array(), page.position());
     }
 
     public static TemporaryFetchPage decodeFramePage(byte[] bytes) {
-        java.nio.ByteBuffer le = java.nio.ByteBuffer.wrap(bytes).order(java.nio.ByteOrder.LITTLE_ENDIAN);
-        int count = le.getInt();
-        int nextLen = le.getInt();
+        java.nio.ByteBuffer buf = java.nio.ByteBuffer.wrap(bytes).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        int count = buf.getInt();
+        int nextLen = buf.getInt();
         String nextStr = "";
         if (nextLen > 0) {
-            byte[] nextBytes = new byte[nextLen];
-            le.get(nextBytes);
-            nextStr = new String(nextBytes, java.nio.charset.StandardCharsets.UTF_8);
+            int pos = buf.position();
+            nextStr = new String(bytes, pos, nextLen, java.nio.charset.StandardCharsets.ISO_8859_1);
+            buf.position(pos + nextLen);
         }
         List<FeedRecord> out = new ArrayList<>(Math.max(0, count));
         for (int i = 0; i < count; i++) {
-            int curLen = le.getInt();
-            byte[] curBytes = new byte[curLen];
-            le.get(curBytes);
-            String cur = new String(curBytes, java.nio.charset.StandardCharsets.UTF_8);
-            int frameLen = le.getInt();
-            int frameStart = le.position();
-            java.nio.ByteBuffer be = java.nio.ByteBuffer.wrap(bytes, frameStart, frameLen)
-                    .order(java.nio.ByteOrder.BIG_ENDIAN);
-            int bodyLen = be.getInt();
-            be.position(frameStart + 4 + 4); // skip magic FSR2
-            UUID msgId = new UUID(be.getLong(), be.getLong());
-            UUID prodId = new UUID(be.getLong(), be.getLong());
-            long seq = be.getLong();
-            long eventTimeNs = be.getLong();
-            long ingestTimeNs = be.getLong();
-            int keyLen = be.getInt();
-            int valLen = be.getInt();
-            int metaCount = Short.toUnsignedInt(be.getShort());
-            byte[] key = new byte[keyLen];
-            be.get(key);
-            byte[] val = new byte[valLen];
-            be.get(val);
+            buf.order(java.nio.ByteOrder.LITTLE_ENDIAN);
+            int curLen = buf.getInt();
+            int curPos = buf.position();
+            String cur = new String(bytes, curPos, curLen, java.nio.charset.StandardCharsets.ISO_8859_1);
+            buf.position(curPos + curLen);
+            int frameLen = buf.getInt();
+            int frameStart = buf.position();
+            buf.order(java.nio.ByteOrder.BIG_ENDIAN);
+            buf.position(frameStart + 8);
+            UUID msgId = new UUID(buf.getLong(), buf.getLong());
+            UUID prodId = new UUID(buf.getLong(), buf.getLong());
+            long seq = buf.getLong();
+            long eventTimeNs = buf.getLong();
+            long ingestTimeNs = buf.getLong();
+            int keyLen = buf.getInt();
+            int valLen = buf.getInt();
+            int metaCount = Short.toUnsignedInt(buf.getShort());
+            int kvPos = buf.position();
+            byte[] key = Arrays.copyOfRange(bytes, kvPos, kvPos + keyLen);
+            byte[] val = Arrays.copyOfRange(bytes, kvPos + keyLen, kvPos + keyLen + valLen);
+            buf.position(kvPos + keyLen + valLen);
             Map<String, byte[]> meta = metaCount == 0 ? Map.of() : new LinkedHashMap<>();
             for (int m = 0; m < metaCount; m++) {
-                int nLen = Short.toUnsignedInt(be.getShort());
-                int vLen = be.getInt();
-                byte[] nb = new byte[nLen];
-                be.get(nb);
-                byte[] vb = new byte[vLen];
-                be.get(vb);
-                meta.put(new String(nb, java.nio.charset.StandardCharsets.UTF_8), vb);
+                int nLen = Short.toUnsignedInt(buf.getShort());
+                int vLen = buf.getInt();
+                int mp = buf.position();
+                String mName = new String(bytes, mp, nLen, java.nio.charset.StandardCharsets.UTF_8);
+                byte[] vb = Arrays.copyOfRange(bytes, mp + nLen, mp + nLen + vLen);
+                buf.position(mp + nLen + vLen);
+                meta.put(mName, vb);
             }
             out.add(new FeedRecord(
-                    Cursor.of(cur), msgId, prodId, seq, eventTimeNs, ingestTimeNs,
-                    key, val, metaCount == 0 ? meta : Map.copyOf(meta)));
-            le.position(frameStart + frameLen);
+                    new Cursor(cur), msgId, prodId, seq, eventTimeNs, ingestTimeNs,
+                    key, val, meta));
+            buf.position(frameStart + frameLen);
         }
         return new TemporaryFetchPage(
-                List.copyOf(out),
-                nextStr.isEmpty() ? null : Cursor.of(nextStr));
+                out,
+                nextStr.isEmpty() ? null : new Cursor(nextStr));
+    }
+
+    public static dev.whitewater.Writer.BatchResult decodeBatchResult(byte[] bytes) {
+        if (bytes.length >= 4 && bytes[0] == 'F' && bytes[1] == 'S' && bytes[2] == 'B' && bytes[3] == '1') {
+            java.nio.ByteBuffer be = java.nio.ByteBuffer.wrap(bytes).order(java.nio.ByteOrder.BIG_ENDIAN);
+            be.position(4);
+            int count = be.getInt();
+            int recCount = be.getInt();
+            int recBytes = be.getInt();
+            double pressure = be.getDouble();
+            long retryAfter = be.getLong();
+            long maxFrame = be.getLong();
+            boolean batchHotKey = be.get() != 0;
+            ServerFeedback fb = new ServerFeedback(recCount, recBytes, pressure, retryAfter, maxFrame, batchHotKey);
+            List<AppendResult> out = new ArrayList<>(Math.max(0, count));
+            for (int i = 0; i < count; i++) {
+                UUID msgId = new UUID(be.getLong(), be.getLong());
+                boolean dedup = be.get() != 0;
+                boolean itemHot = be.get() != 0;
+                int curLen = Short.toUnsignedInt(be.getShort());
+                byte[] curBytes = new byte[curLen];
+                be.get(curBytes);
+                String cur = new String(curBytes, java.nio.charset.StandardCharsets.UTF_8);
+                ServerFeedback itemFb = itemHot == batchHotKey ? fb
+                        : new ServerFeedback(recCount, recBytes, pressure, retryAfter, maxFrame, itemHot);
+                out.add(new AppendResult(msgId, Cursor.of(cur), dedup, "majority_committed", itemFb));
+            }
+            return new dev.whitewater.Writer.BatchResult(out, fb);
+        }
+        try {
+            JsonNode response = Transport.json().readTree(bytes);
+            List<AppendResult> results = new ArrayList<>(response.path("results").size());
+            response.path("results").forEach(node -> results.add(appendResult(node)));
+            return new dev.whitewater.Writer.BatchResult(List.copyOf(results), feedback(response.path("feedback")));
+        } catch (java.io.IOException e) {
+            throw new IllegalStateException("failed to decode batch response", e);
+        }
+    }
+
+    public static Cursor peekFramePageNextCursor(byte[] bytes) {
+        if (bytes == null || bytes.length < 8) return null;
+        java.nio.ByteBuffer le = java.nio.ByteBuffer.wrap(bytes, 0, Math.min(bytes.length, 512))
+                .order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        int count = le.getInt();
+        int nextLen = le.getInt();
+        if (count <= 0 || nextLen <= 0 || 8 + nextLen > bytes.length) return null;
+        return Cursor.of(new String(bytes, 8, nextLen, java.nio.charset.StandardCharsets.UTF_8));
+    }
+
+    private static final int[] BLAKE3_IV = {
+        0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A,
+        0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19
+    };
+    private static final int[][] BLAKE3_SCHED = {
+        {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15},
+        {2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8},
+        {3, 4, 10, 12, 13, 2, 7, 14, 6, 5, 9, 0, 11, 15, 8, 1},
+        {10, 7, 12, 9, 14, 3, 13, 15, 4, 0, 11, 2, 5, 8, 1, 6},
+        {12, 13, 9, 11, 15, 10, 14, 8, 7, 2, 5, 3, 0, 1, 6, 4},
+        {9, 14, 11, 5, 8, 12, 15, 1, 13, 3, 0, 10, 2, 6, 4, 7},
+        {11, 15, 5, 0, 1, 9, 8, 6, 14, 10, 2, 12, 3, 4, 7, 13}
+    };
+
+    private static void b3G(int[] v, int a, int b, int c, int d, int mx, int my) {
+        v[a] = v[a] + v[b] + mx;
+        v[d] = Integer.rotateRight(v[d] ^ v[a], 16);
+        v[c] = v[c] + v[d];
+        v[b] = Integer.rotateRight(v[b] ^ v[c], 12);
+        v[a] = v[a] + v[b] + my;
+        v[d] = Integer.rotateRight(v[d] ^ v[a], 8);
+        v[c] = v[c] + v[d];
+        v[b] = Integer.rotateRight(v[b] ^ v[c], 7);
+    }
+
+    /** Compute the 16-byte big-endian unsigned KeyToken (first 16 bytes of BLAKE3(key)) for keys <= 64B. */
+    public static byte[] keyToken(byte[] key) {
+        int len = Math.min(key.length, 64);
+        int[] m = new int[16];
+        for (int i = 0; i < len; i++) {
+            m[i >> 2] |= (key[i] & 0xFF) << ((i & 3) << 3);
+        }
+        int[] v = {
+            BLAKE3_IV[0], BLAKE3_IV[1], BLAKE3_IV[2], BLAKE3_IV[3],
+            BLAKE3_IV[4], BLAKE3_IV[5], BLAKE3_IV[6], BLAKE3_IV[7],
+            BLAKE3_IV[0], BLAKE3_IV[1], BLAKE3_IV[2], BLAKE3_IV[3],
+            0, 0, len, 11
+        };
+        for (int r = 0; r < 7; r++) {
+            int[] s = BLAKE3_SCHED[r];
+            b3G(v, 0, 4,  8, 12, m[s[0]],  m[s[1]]);
+            b3G(v, 1, 5,  9, 13, m[s[2]],  m[s[3]]);
+            b3G(v, 2, 6, 10, 14, m[s[4]],  m[s[5]]);
+            b3G(v, 3, 7, 11, 15, m[s[6]],  m[s[7]]);
+            b3G(v, 0, 5, 10, 15, m[s[8]],  m[s[9]]);
+            b3G(v, 1, 6, 11, 12, m[s[10]], m[s[11]]);
+            b3G(v, 2, 7,  8, 13, m[s[12]], m[s[13]]);
+            b3G(v, 3, 4,  9, 14, m[s[14]], m[s[15]]);
+        }
+        byte[] out = new byte[16];
+        for (int i = 0; i < 4; i++) {
+            int word = v[i] ^ v[i + 8];
+            out[i * 4]     = (byte) (word);
+            out[i * 4 + 1] = (byte) (word >>> 8);
+            out[i * 4 + 2] = (byte) (word >>> 16);
+            out[i * 4 + 3] = (byte) (word >>> 24);
+        }
+        return out;
     }
 }

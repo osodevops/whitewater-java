@@ -30,6 +30,10 @@ public final class Transport {
     private final List<URI> endpoints;
     private final String apiKey;
     private final HttpClient http;
+
+    private HttpClient http() {
+        return http;
+    }
     private final AtomicInteger next = new AtomicInteger();
     private final dev.whitewater.schema.SchemaRegistry schemaRegistry =
             new dev.whitewater.schema.SchemaRegistry(this);
@@ -79,6 +83,26 @@ public final class Transport {
         });
     }
 
+    public URI nextEndpoint() {
+        return endpoint();
+    }
+
+    public JsonNode postOn(URI target, String path, JsonNode body) {
+        return roundTrip(() -> {
+            try {
+                return HttpRequest.newBuilder(target.resolve(path))
+                        .POST(HttpRequest.BodyPublishers.ofByteArray(JSON.writeValueAsBytes(body)))
+                        .header("authorization", "Bearer " + apiKey)
+                        .header("content-type", "application/json")
+                        .header("accept", "application/json")
+                        .timeout(Duration.ofSeconds(60))
+                        .build();
+            } catch (IOException e) {
+                throw new IllegalStateException("request serialization failed", e);
+            }
+        });
+    }
+
     public JsonNode postBinary(String path, byte[] body) {
         return roundTrip(() -> HttpRequest.newBuilder(endpoint().resolve(path))
                 .POST(HttpRequest.BodyPublishers.ofByteArray(body))
@@ -87,6 +111,29 @@ public final class Transport {
                 .header("accept", "application/json")
                 .timeout(Duration.ofSeconds(60))
                 .build());
+    }
+
+    public byte[] postBinaryFrames(URI target, String path, byte[] body) {
+        try {
+            HttpRequest request = HttpRequest.newBuilder(target.resolve(path))
+                    .POST(HttpRequest.BodyPublishers.ofByteArray(body))
+                    .header("authorization", "Bearer " + apiKey)
+                    .header("content-type", "application/vnd.whitewater.frames")
+                    .header("accept", "application/vnd.whitewater.frames")
+                    .timeout(Duration.ofSeconds(60))
+                    .build();
+            HttpResponse<byte[]> response = http().send(request, HttpResponse.BodyHandlers.ofByteArray());
+            if (response.statusCode() / 100 == 2) {
+                return response.body();
+            }
+            throw mapError(response.statusCode(), parse(response.body()));
+        } catch (IOException e) {
+            throw new WhitewaterException.Unavailable(0, null,
+                    "Node unreachable: " + e.getMessage());
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new WhitewaterException.Unavailable(0, null, "interrupted while awaiting response");
+        }
     }
 
     public byte[] postFramePage(String path, JsonNode body) {
@@ -98,7 +145,7 @@ public final class Transport {
                     .header("accept", "application/vnd.whitewater.frames")
                     .timeout(Duration.ofSeconds(60))
                     .build();
-            HttpResponse<byte[]> response = http.send(request, HttpResponse.BodyHandlers.ofByteArray());
+            HttpResponse<byte[]> response = http().send(request, HttpResponse.BodyHandlers.ofByteArray());
             if (response.statusCode() / 100 == 2) {
                 return response.body();
             }
@@ -134,7 +181,7 @@ public final class Transport {
         }
         HttpResponse<byte[]> response;
         try {
-            response = http.send(builder.build(), HttpResponse.BodyHandlers.ofByteArray());
+            response = http().send(builder.build(), HttpResponse.BodyHandlers.ofByteArray());
         } catch (IOException e) {
             throw new WhitewaterException.Unavailable(0, null,
                     "Node unreachable: " + e.getMessage());
@@ -157,7 +204,7 @@ public final class Transport {
         HttpRequest request = requestSupplier.get();
         HttpResponse<byte[]> response;
         try {
-            response = http.send(request, HttpResponse.BodyHandlers.ofByteArray());
+            response = http().send(request, HttpResponse.BodyHandlers.ofByteArray());
         } catch (IOException e) {
             throw new WhitewaterException.Unavailable(0, null,
                     "Node unreachable: " + e.getMessage());
@@ -207,5 +254,21 @@ public final class Transport {
             return new WhitewaterException.AmbiguousResult(status, code, message);
         }
         return new WhitewaterException.Refused(status, code, message);
+    }
+    public java.util.concurrent.CompletableFuture<byte[]> postBinaryFramesAsync(URI target, String path, byte[] body) {
+        HttpRequest request = HttpRequest.newBuilder(target.resolve(path))
+                .POST(HttpRequest.BodyPublishers.ofByteArray(body))
+                .header("authorization", "Bearer " + apiKey)
+                .header("content-type", "application/vnd.whitewater.frames")
+                .header("accept", "application/vnd.whitewater.frames")
+                .timeout(Duration.ofSeconds(60))
+                .build();
+        return http().sendAsync(request, HttpResponse.BodyHandlers.ofByteArray())
+                .thenApply(response -> {
+                    if (response.statusCode() / 100 == 2) {
+                        return response.body();
+                    }
+                    throw mapError(response.statusCode(), parse(response.body()));
+                });
     }
 }
