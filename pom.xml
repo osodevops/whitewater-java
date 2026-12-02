@@ -10,6 +10,15 @@
   <packaging>jar</packaging>
 
   <name>Whitewater Java client</name>
+
+  <licenses>
+    <license>
+      <name>Apache License, Version 2.0</name>
+      <url>https://www.apache.org/licenses/LICENSE-2.0</url>
+      <distribution>repo</distribution>
+    </license>
+  </licenses>
+
   <description>
     Java SDK for Whitewater Riverbeds: Admin (WCL), Writer, Reader, and
     Subscription member clients over the versioned whitewater-protocol wire

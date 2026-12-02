@@ -541,3 +541,7 @@ explicit escape hatches for the same wire contract.
 | `WhitewaterException` | `code()` | `.Refused` `.StaleSession` `.AmbiguousResult` `.Conflict` `.Unavailable` `.LeaseConflict` |
 | `Time.h/.m/.s/.ms/.us/.ns/.d/.of(Duration)` | duration | Window + delay declarations |
 | `FakeRiverbed.start()` | — | Loopback wire-contract test double |
+
+## License
+
+Apache-2.0 — Copyright 2026 Finnstream Oy. See [LICENSE](LICENSE).
