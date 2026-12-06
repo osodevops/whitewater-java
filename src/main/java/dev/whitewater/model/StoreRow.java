@@ -1,5 +1,7 @@
 package dev.whitewater.model;
 
+import java.util.Map;
+
 /**
  * One StateStore row. Key and payload arrive decoded through the bound
  * {@link Codec}s — a {@code StateStore<String, User>} yields
@@ -10,9 +12,19 @@ package dev.whitewater.model;
  * applied/committed positions and whether it answered behind. Re-read
  * the key with {@code store.get(key)} when you need a newer answer.
  */
-public record StoreRow<K, V>(K key, V payload, String appliedCursor, StoreFreshness freshness) {
+public record StoreRow<K, V>(
+        K key,
+        V payload,
+        String appliedCursor,
+        StoreFreshness freshness,
+        Map<String, byte[]> metadata,
+        long updatedAtNs) {
 
     public StoreRow(K key, V payload) {
         this(key, payload, null, null);
+    }
+
+    public StoreRow(K key, V payload, String appliedCursor, StoreFreshness freshness) {
+        this(key, payload, appliedCursor, freshness, Map.of(), 0L);
     }
 }

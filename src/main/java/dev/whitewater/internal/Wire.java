@@ -220,7 +220,26 @@ public final class Wire {
                 b64(node.path("key_base64").asText()),
                 b64(node.path("payload_base64").asText()),
                 cursor.isNull() || cursor.isMissingNode() ? null : cursor.asText(),
-                freshness);
+                freshness,
+                metadata(node.path("metadata_base64")),
+                updatedAtNs(node));
+    }
+
+    /** Row write time from its decimal-string (or numeric) JSON form;
+     * zero when the server predates the field. */
+    public static long updatedAtNs(JsonNode node) {
+        JsonNode value = node.path("updated_at_ns");
+        if (value.isMissingNode() || value.isNull()) {
+            return 0L;
+        }
+        if (value.isNumber()) {
+            return value.asLong();
+        }
+        try {
+            return Long.parseLong(value.asText());
+        } catch (NumberFormatException e) {
+            return 0L;
+        }
     }
 
     public static StoreRows<byte[], byte[]> storeRows(JsonNode node) {

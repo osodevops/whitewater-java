@@ -154,6 +154,17 @@ public final class StateStore<K, V> implements ScopedRef {
      * one per call.
      */
     public MutationResult put(K key, V value, Map<String, ?> named, UUID mutationId) {
+        return put(key, value, named, mutationId, null);
+    }
+
+    /**
+     * Insert or replace one row carrying optional record Metadata — the same
+     * writer-supplied key/value bytes Feed records accept. A put replaces the
+     * row wholesale: pass the metadata the row should keep, or null to write
+     * the row without metadata.
+     */
+    public MutationResult put(
+            K key, V value, Map<String, ?> named, UUID mutationId, Map<String, byte[]> metadata) {
         Objects.requireNonNull(key, "key");
         Objects.requireNonNull(value, "value");
         byte[] keyBytes = keyCodec.encode(key);
@@ -165,6 +176,10 @@ public final class StateStore<K, V> implements ScopedRef {
         op.put("payload_base64", Wire.b64(payloadBytes));
         if (named != null && !named.isEmpty()) {
             op.set("named", Wire.namedValues(named));
+        }
+        if (metadata != null && !metadata.isEmpty()) {
+            ObjectNode wireMetadata = op.putObject("metadata_base64");
+            metadata.forEach((metaName, metaValue) -> wireMetadata.put(metaName, Wire.b64(metaValue)));
         }
         ObjectNode body = Transport.json().createObjectNode();
         body.put("store", name);
@@ -287,7 +302,9 @@ public final class StateStore<K, V> implements ScopedRef {
                 appliedCursor.isNull() || appliedCursor.isMissingNode()
                         ? null
                         : appliedCursor.asText(),
-                Wire.storeFreshness(response));
+                Wire.storeFreshness(response),
+                Wire.metadata(response.path("metadata_base64")),
+                Wire.updatedAtNs(response));
     }
 
     /**
@@ -528,7 +545,9 @@ public final class StateStore<K, V> implements ScopedRef {
                 keyCodec.decode(row.key()),
                 payloadCodec.decode(row.payload()),
                 row.appliedCursor(),
-                row.freshness());
+                row.freshness(),
+                row.metadata(),
+                row.updatedAtNs());
     }
 
     private StoreRows<K, V> typed(StoreRows<byte[], byte[]> rows) {
