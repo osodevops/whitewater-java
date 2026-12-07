@@ -222,13 +222,26 @@ public final class Wire {
                 cursor.isNull() || cursor.isMissingNode() ? null : cursor.asText(),
                 freshness,
                 metadata(node.path("metadata_base64")),
-                updatedAtNs(node));
+                createdAtNs(node),
+                updatedAtNs(node),
+                updateCount(node));
     }
 
-    /** Row write time from its decimal-string (or numeric) JSON form;
-     * zero when the server predates the field. */
+    public static long createdAtNs(JsonNode node) {
+        return longField(node, "created_at_ns");
+    }
+
     public static long updatedAtNs(JsonNode node) {
-        JsonNode value = node.path("updated_at_ns");
+        return longField(node, "updated_at_ns");
+    }
+
+    public static long updateCount(JsonNode node) {
+        return longField(node, "update_count");
+    }
+
+    /** Row numeric/decimal-string field; zero when the server predates the field. */
+    private static long longField(JsonNode node, String field) {
+        JsonNode value = node.path(field);
         if (value.isMissingNode() || value.isNull()) {
             return 0L;
         }

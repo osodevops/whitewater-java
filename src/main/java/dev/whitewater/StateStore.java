@@ -304,7 +304,9 @@ public final class StateStore<K, V> implements ScopedRef {
                         : appliedCursor.asText(),
                 Wire.storeFreshness(response),
                 Wire.metadata(response.path("metadata_base64")),
-                Wire.updatedAtNs(response));
+                Wire.createdAtNs(response),
+                Wire.updatedAtNs(response),
+                Wire.updateCount(response));
     }
 
     /**
@@ -547,7 +549,9 @@ public final class StateStore<K, V> implements ScopedRef {
                 row.appliedCursor(),
                 row.freshness(),
                 row.metadata(),
-                row.updatedAtNs());
+                row.createdAtNs(),
+                row.updatedAtNs(),
+                row.updateCount());
     }
 
     private StoreRows<K, V> typed(StoreRows<byte[], byte[]> rows) {
