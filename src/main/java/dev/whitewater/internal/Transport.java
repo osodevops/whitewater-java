@@ -87,6 +87,10 @@ public final class Transport {
         return endpoint();
     }
 
+    public List<URI> endpoints() {
+        return endpoints;
+    }
+
     public JsonNode postOn(URI target, String path, JsonNode body) {
         return roundTrip(() -> {
             try {

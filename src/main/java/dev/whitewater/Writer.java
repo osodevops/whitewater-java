@@ -69,12 +69,16 @@ public final class Writer {
     /** Batch result: per-record results plus server batching guidance. */
     public record BatchResult(List<AppendResult> results, ServerFeedback feedback) {}
 
+    record RouteEntry(byte[] endExclusive, java.net.URI ownerUri) {}
+
     private final Transport transport;
     private final Executor executor;
     private final String writer;
     private volatile long sessionEpoch;
     private volatile boolean sessionOpen;
     private volatile java.net.URI pinnedEndpoint;
+    private volatile long routeEpoch;
+    private volatile List<RouteEntry> routeEntries = List.of();
     private boolean compression;
     private boolean binaryAppends;
 
@@ -107,8 +111,9 @@ public final class Writer {
                 .put("command", "open_writer_session")
                 .put("writer", writer);
         java.net.URI target = transport.nextEndpoint();
-        JsonNode epoch = transport.postOn(target, "/v1/admin/commands", body)
-                .path("results").path(0).path("data").path("session_epoch");
+        JsonNode data = transport.postOn(target, "/v1/admin/commands", body)
+                .path("results").path(0).path("data");
+        JsonNode epoch = data.path("session_epoch");
         this.pinnedEndpoint = target;
         if (!epoch.isNumber()) {
             throw new IllegalStateException(
@@ -116,6 +121,85 @@ public final class Writer {
         }
         this.sessionEpoch = epoch.asLong();
         this.sessionOpen = true;
+        applyRouteNode(data);
+    }
+
+    /** Cached Feed route-version token; advances on splits, merges, and owner moves. */
+    public long routeEpoch() {
+        return routeEpoch;
+    }
+
+    /** Number of Active Range routes cached for this Writer's Feed. */
+    public int routeCount() {
+        return routeEntries.size();
+    }
+
+    /** Refresh cached Active Range routes from {@code POST /v1/writers/routes}. */
+    public synchronized long refreshRoutes() {
+        var body = Transport.json().createObjectNode();
+        body.put("writer", writer);
+        JsonNode response = transport.post("/v1/writers/routes", body);
+        applyRouteNode(response);
+        return this.routeEpoch;
+    }
+
+    private void applyRouteNode(JsonNode node) {
+        if (node == null || node.isMissingNode() || node.isNull()) {
+            return;
+        }
+        long nextEpoch = node.path("route_epoch").asLong(0L);
+        JsonNode arr = node.has("range_routes") ? node.path("range_routes") : node.path("routes");
+        if (!arr.isArray() || arr.isEmpty()) {
+            return;
+        }
+        List<java.net.URI> eps = transport.endpoints();
+        var list = new java.util.ArrayList<RouteEntry>(arr.size());
+        for (JsonNode item : arr) {
+            JsonNode endNode = item.path("end_exclusive");
+            byte[] endBytes = endNode.isTextual() ? parseHex16(endNode.asText()) : null;
+            String owner = item.path("owner").asText("");
+            list.add(new RouteEntry(endBytes, mapOwnerUri(owner, eps)));
+        }
+        this.routeEpoch = nextEpoch;
+        this.routeEntries = List.copyOf(list);
+    }
+
+    private static byte[] parseHex16(String hex) {
+        if (hex == null || hex.length() != 32) {
+            return null;
+        }
+        byte[] out = new byte[16];
+        for (int i = 0; i < 16; i++) {
+            out[i] = (byte) Integer.parseInt(hex.substring(i * 2, i * 2 + 2), 16);
+        }
+        return out;
+    }
+
+    private static java.net.URI mapOwnerUri(String owner, List<java.net.URI> eps) {
+        if (owner != null && !eps.isEmpty()) {
+            for (int i = 0; i < eps.size(); i++) {
+                String num = String.valueOf(i + 1);
+                if (owner.endsWith("node" + num) || owner.endsWith("-" + num)) {
+                    return eps.get(i);
+                }
+            }
+            return eps.get(0);
+        }
+        return null;
+    }
+
+    private static int selectRouteIndex(List<RouteEntry> routes, byte[] key) {
+        if (routes.size() <= 1 || key == null || key.length == 0) {
+            return 0;
+        }
+        byte[] token = Wire.keyToken(key);
+        for (int i = 0; i < routes.size(); i++) {
+            byte[] end = routes.get(i).endExclusive();
+            if (end == null || java.util.Arrays.compareUnsigned(token, end) < 0) {
+                return i;
+            }
+        }
+        return routes.size() - 1;
     }
 
     public String writer() {
@@ -180,9 +264,52 @@ public final class Writer {
             transport.schemaRegistry().validateResourceBatch(feed, records);
         }
         ensureOpen();
+        List<RouteEntry> routes = this.routeEntries;
+        long cachedEpoch = this.routeEpoch;
+        if (routes.size() > 1 && records.size() > 1) {
+            List<List<Integer>> idxBuckets = new java.util.ArrayList<>(routes.size());
+            List<List<Record>> recBuckets = new java.util.ArrayList<>(routes.size());
+            for (int i = 0; i < routes.size(); i++) {
+                idxBuckets.add(new java.util.ArrayList<>());
+                recBuckets.add(new java.util.ArrayList<>());
+            }
+            for (int i = 0; i < records.size(); i++) {
+                Record r = records.get(i);
+                int rIdx = selectRouteIndex(routes, r.key());
+                idxBuckets.get(rIdx).add(i);
+                recBuckets.get(rIdx).add(r);
+            }
+            int nonEmpty = 0;
+            for (var b : recBuckets) {
+                if (!b.isEmpty()) nonEmpty++;
+            }
+            if (nonEmpty > 1) {
+                AppendResult[] ordered = new AppendResult[records.size()];
+                ServerFeedback lastFeedback = null;
+                for (int rIdx = 0; rIdx < routes.size(); rIdx++) {
+                    var subRecords = recBuckets.get(rIdx);
+                    if (subRecords.isEmpty()) continue;
+                    BatchResult sub = sendSubBatch(routes.get(rIdx).ownerUri(), subRecords, cachedEpoch);
+                    lastFeedback = sub.feedback();
+                    var indices = idxBuckets.get(rIdx);
+                    for (int j = 0; j < indices.size(); j++) {
+                        ordered[indices.get(j)] = sub.results().get(j);
+                    }
+                }
+                return new BatchResult(List.of(ordered), lastFeedback);
+            }
+        }
+        java.net.URI target = null;
+        if (!routes.isEmpty() && !records.isEmpty()) {
+            target = routes.get(selectRouteIndex(routes, records.get(0).key())).ownerUri();
+        }
+        return sendSubBatch(target, records, cachedEpoch);
+    }
+
+    private BatchResult sendSubBatch(java.net.URI ownerTarget, List<Record> records, long cachedEpoch) {
         if (binaryAppends) {
             byte[] page = Wire.encodeAppendPage(writer, sessionEpoch, compression, records);
-            java.net.URI target = transport.nextEndpoint();
+            java.net.URI target = ownerTarget != null ? ownerTarget : transport.nextEndpoint();
             try {
                 return Wire.decodeBatchResult(transport.postBinaryFrames(target, "/v1/writers/append-batch", page));
             } catch (WhitewaterException.Unavailable e) {
@@ -203,10 +330,26 @@ public final class Writer {
         }
         var body = Transport.json().createObjectNode();
         body.set("records", array);
-        JsonNode response = transport.post("/v1/writers/append-batch", body);
+        JsonNode response;
+        if (ownerTarget != null) {
+            try {
+                response = transport.postOn(ownerTarget, "/v1/writers/append-batch", body);
+            } catch (WhitewaterException.Unavailable e) {
+                response = transport.post("/v1/writers/append-batch", body);
+            }
+        } else {
+            response = transport.post("/v1/writers/append-batch", body);
+        }
         List<AppendResult> results = new java.util.ArrayList<>(response.path("results").size());
         response.path("results").forEach(node -> results.add(Wire.appendResult(node)));
-        return new BatchResult(List.copyOf(results), Wire.feedback(response.path("feedback")));
+        ServerFeedback fb = Wire.feedback(response.path("feedback"));
+        if (fb != null && fb.routeEpoch() > 0 && cachedEpoch > 0 && fb.routeEpoch() != cachedEpoch) {
+            try {
+                refreshRoutes();
+            } catch (RuntimeException ignored) {
+            }
+        }
+        return new BatchResult(List.copyOf(results), fb);
     }
 
     public CompletableFuture<AppendResult> appendAsync(byte[] key, byte[] payload) {

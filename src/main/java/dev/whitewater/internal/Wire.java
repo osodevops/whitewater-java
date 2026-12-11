@@ -64,7 +64,8 @@ public final class Wire {
                 node.path("pressure").asDouble(),
                 node.path("retry_after_ms").asLong(),
                 node.path("max_frame_bytes").asLong(),
-                node.path("hot_key").asBoolean(false));
+                node.path("hot_key").asBoolean(false),
+                node.path("route_epoch").asLong(0L));
     }
 
     public static AppendResult appendResult(JsonNode node) {

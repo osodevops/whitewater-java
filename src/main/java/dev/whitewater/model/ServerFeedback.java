@@ -12,4 +12,16 @@ public record ServerFeedback(
         double pressure,
         long retryAfterMs,
         long maxFrameBytes,
-        boolean hotKey) {}
+        boolean hotKey,
+        long routeEpoch) {
+
+    public ServerFeedback(
+            int recommendedBatchCount,
+            int recommendedBatchBytes,
+            double pressure,
+            long retryAfterMs,
+            long maxFrameBytes,
+            boolean hotKey) {
+        this(recommendedBatchCount, recommendedBatchBytes, pressure, retryAfterMs, maxFrameBytes, hotKey, 0L);
+    }
+}
