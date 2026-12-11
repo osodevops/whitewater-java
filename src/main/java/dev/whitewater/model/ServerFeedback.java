@@ -13,7 +13,9 @@ public record ServerFeedback(
         long retryAfterMs,
         long maxFrameBytes,
         boolean hotKey,
-        long routeEpoch) {
+        long routeEpoch,
+        long queueDepth,
+        long commitLatencyUs) {
 
     public ServerFeedback(
             int recommendedBatchCount,
@@ -22,6 +24,17 @@ public record ServerFeedback(
             long retryAfterMs,
             long maxFrameBytes,
             boolean hotKey) {
-        this(recommendedBatchCount, recommendedBatchBytes, pressure, retryAfterMs, maxFrameBytes, hotKey, 0L);
+        this(recommendedBatchCount, recommendedBatchBytes, pressure, retryAfterMs, maxFrameBytes, hotKey, 0L, 0L, 0L);
+    }
+
+    public ServerFeedback(
+            int recommendedBatchCount,
+            int recommendedBatchBytes,
+            double pressure,
+            long retryAfterMs,
+            long maxFrameBytes,
+            boolean hotKey,
+            long routeEpoch) {
+        this(recommendedBatchCount, recommendedBatchBytes, pressure, retryAfterMs, maxFrameBytes, hotKey, routeEpoch, 0L, 0L);
     }
 }
