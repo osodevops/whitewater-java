@@ -145,6 +145,8 @@ store.put("emp-1", employee, employee.passport());
 // Raw Map is still supported when you want dynamic keys:
 store.put("emp-1", employee, Map.of("passport", "P111", "department", "eng"));
 store.put("emp-1", employee, (StoreKeySet) null, stableMutationUuid);  // caller-owned idempotency
+store.put("emp-1", employee, Map.of("department", "eng"), stableMutationUuid,
+        Map.of("trace", "t-1".getBytes()));                            // optional row Metadata
 store.delete("emp-1");                                                  // mutationId auto-generated
 store.delete("emp-1", stableMutationUuid);
 ```
@@ -170,6 +172,10 @@ store.delete("emp-1", stableMutationUuid);
 var row = store.get("emp-1");                       // StoreRow<String, Employee> | null
 Employee alice = row.payload();                      // decoded — never getBytes
 String id = row.key();                               // decoded too
+row.metadata();                                      // Map<String, byte[]> optional row Metadata
+row.createdAtNs();                                   // Unix epoch ns when first created
+row.updatedAtNs();                                   // Unix epoch ns of last mutation
+row.updateCount();                                   // monotonic write count (1 on create)
 
 var fresh = store.getStrict("emp-1");               // bounded-waits for the committed frontier
 

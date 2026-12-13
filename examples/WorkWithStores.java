@@ -80,7 +80,10 @@ public class WorkWithStores {
         Employee alice = row.payload();                      // decoded for you
         System.out.println(alice.name() + " works in " + alice.department());
         System.out.println("freshness: " + row.freshness().servedBy()
-                + (row.freshness().behind() ? " (behind)" : ""));
+                + (row.freshness().behind() ? " (behind)" : "")
+                + ", created=" + row.createdAtNs()
+                + ", updated=" + row.updatedAtNs()
+                + ", updates=" + row.updateCount());
 
         // 5. Named-key group lookup — every eng row.
         var eng = store.getByStrict("department", "eng", Duration.ofSeconds(5));

@@ -288,6 +288,17 @@ Members claim work leases; there is no global rebalance.
 - **Explicit epoch**: `domain.writerSession(name, epoch)` binds a session
   opened elsewhere; `append` with a stable `requestId` per logical write.
   The server dedupes identical request IDs and fences stale sequences.
+- **Range-affine owner-direct batching**: `Writer.appendBatch` caches
+  `range_routes` and `route_epoch` from `OPEN WRITER SESSION`, partitions
+  multi-range batches by 16-byte BLAKE3 `KeyToken` directly to each
+  range's Append Owner (falling back to endpoint rotation on
+  `Unavailable`), and refreshes routes via `POST /v1/writers/routes`
+  whenever `feedback.routeEpoch()` advances.
+- **Auto-tune & virtual clock**: `PredictiveAutoTuner` +
+  `PredictiveAutoTuner.VirtualClock` ("time machine") adapt batch cap and
+  linger from observed arrival rate, a `[0.0, 1.0]` performance slider,
+  server `queueDepth`/`commitLatencyUs` feedback, and a 96-slot daily
+  load curve.
 - **Ad-hoc**: `domain.feedOps().append(feed, new FeedAppend(requestId,
   writerSessionId, key, payload))` — caller supplies ephemeral writer
   identity; same dedup rule.

@@ -334,7 +334,7 @@ you want when a read looks stale. `get`/`getBy` read immediately;
 committed frontier rather than answering stale. A complete enrichment
 service — read → store lookup + named-key fallback → enriched feed or
 DLQ → counters — is in [examples/EnrichUsers.java](examples/EnrichUsers.java).
-See [docs/stores.md](docs/stores.md) for the full store guide.
+Every returned row also exposes optional record Metadata plus built-in lifecycle counters (`row.metadata()`, `row.createdAtNs()`, `row.updatedAtNs()`, and `row.updateCount()`). See [docs/stores.md](docs/stores.md) for the full store guide.
 
 ## Working with Pipes
 
