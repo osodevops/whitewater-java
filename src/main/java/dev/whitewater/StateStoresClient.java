@@ -44,7 +44,7 @@ public final class StateStoresClient {
     public <K, V> StateStore<K, V> define(
             StateStoreSpec spec, String source, Class<K> keyType, Class<V> payloadType) {
         return define(spec, source,
-                dev.whitewater.model.Codecs.forClass(keyType),
+                dev.whitewater.model.Codecs.forSimpleKeyClass(keyType),
                 dev.whitewater.model.Codecs.forClass(payloadType));
     }
 
@@ -54,6 +54,9 @@ public final class StateStoresClient {
         if (spec == null) {
             throw new IllegalArgumentException(
                     "define() takes a StateStoreSpec — use StateStoreSpec.named(name)");
+        }
+        if (keyCodec != null) {
+            dev.whitewater.model.Codecs.requireSimpleKeyCodec(keyCodec);
         }
         if (dev.whitewater.schema.SchemaRegistry.isReservedStoreName(spec.name())) {
             throw new IllegalArgumentException(

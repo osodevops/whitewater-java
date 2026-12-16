@@ -859,7 +859,7 @@ public final class WhitewaterClient implements AutoCloseable {
     <K, V> StateStore<K, V> stateStore(String name, Class<K> keyType, Class<V> payloadType) {
         return stateStore(
                 name,
-                dev.whitewater.model.Codecs.forClass(keyType),
+                dev.whitewater.model.Codecs.forSimpleKeyClass(keyType),
                 dev.whitewater.model.Codecs.forClass(payloadType));
     }
 

@@ -4,7 +4,10 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.JsonNode;
 import dev.whitewater.internal.Transport;
 
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.util.Objects;
+import java.util.UUID;
 import java.util.function.Function;
 
 /**
@@ -17,7 +20,7 @@ public final class Codecs {
 
     private Codecs() {}
 
-    private static final Codec<byte[]> BYTES = new Codec<>() {
+    private static final SimpleKeyCodec<byte[]> BYTES = new SimpleKeyCodec<>() {
         @Override
         public byte[] encode(byte[] value) {
             return value;
@@ -29,7 +32,7 @@ public final class Codecs {
         }
     };
 
-    private static final Codec<String> UTF8 = new Codec<>() {
+    private static final SimpleKeyCodec<String> UTF8 = new SimpleKeyCodec<>() {
         @Override
         public byte[] encode(String value) {
             return value.getBytes(StandardCharsets.UTF_8);
@@ -39,6 +42,46 @@ public final class Codecs {
         public String decode(byte[] bytes) {
             return new String(bytes, StandardCharsets.UTF_8);
         }
+    };
+
+    private static final SimpleKeyCodec<Long> INT64 = new SimpleKeyCodec<>() {
+        @Override public byte[] encode(Long v) { return ByteBuffer.allocate(Long.BYTES).putLong(Objects.requireNonNull(v, "value")).array(); }
+        @Override public Long decode(byte[] b) {
+            if (b.length != Long.BYTES) throw new IllegalArgumentException("int64 key must be 8 bytes, got " + b.length);
+            return ByteBuffer.wrap(b).getLong();
+        }
+    };
+    private static final SimpleKeyCodec<Integer> INT32 = new SimpleKeyCodec<>() {
+        @Override public byte[] encode(Integer v) { return ByteBuffer.allocate(Integer.BYTES).putInt(Objects.requireNonNull(v, "value")).array(); }
+        @Override public Integer decode(byte[] b) {
+            if (b.length != Integer.BYTES) throw new IllegalArgumentException("int32 key must be 4 bytes, got " + b.length);
+            return ByteBuffer.wrap(b).getInt();
+        }
+    };
+    private static final SimpleKeyCodec<Short> INT16 = new SimpleKeyCodec<>() {
+        @Override public byte[] encode(Short v) { return ByteBuffer.allocate(Short.BYTES).putShort(Objects.requireNonNull(v, "value")).array(); }
+        @Override public Short decode(byte[] b) {
+            if (b.length != Short.BYTES) throw new IllegalArgumentException("int16 key must be 2 bytes, got " + b.length);
+            return ByteBuffer.wrap(b).getShort();
+        }
+    };
+    private static final SimpleKeyCodec<Byte> INT8 = new SimpleKeyCodec<>() {
+        @Override public byte[] encode(Byte v) { return new byte[] { Objects.requireNonNull(v, "value") }; }
+        @Override public Byte decode(byte[] b) {
+            if (b.length != 1) throw new IllegalArgumentException("int8 key must be 1 byte, got " + b.length);
+            return b[0];
+        }
+    };
+    private static final SimpleKeyCodec<Boolean> BOOL = new SimpleKeyCodec<>() {
+        @Override public byte[] encode(Boolean v) { return new byte[] { (byte) (Objects.requireNonNull(v, "value") ? 1 : 0) }; }
+        @Override public Boolean decode(byte[] b) {
+            if (b.length != 1 || (b[0] != 0 && b[0] != 1)) throw new IllegalArgumentException("bool key must be 1 byte (0/1)");
+            return b[0] == 1;
+        }
+    };
+    private static final SimpleKeyCodec<UUID> UUID_CODEC = new SimpleKeyCodec<>() {
+        @Override public byte[] encode(UUID v) { return Objects.requireNonNull(v, "value").toString().getBytes(StandardCharsets.UTF_8); }
+        @Override public UUID decode(byte[] b) { return UUID.fromString(new String(b, StandardCharsets.UTF_8)); }
     };
 
     private static final Codec<JsonNode> JSON_TREE = new Codec<>() {
@@ -62,13 +105,54 @@ public final class Codecs {
     };
 
     /** Identity codec — raw bytes through to the wire. */
-    public static Codec<byte[]> bytes() {
+    public static SimpleKeyCodec<byte[]> bytes() {
         return BYTES;
     }
 
     /** UTF-8 text — the common case for keys and JSON/text payloads. */
-    public static Codec<String> utf8() {
+    public static SimpleKeyCodec<String> utf8() {
         return UTF8;
+    }
+
+    public static SimpleKeyCodec<Long> int64() { return INT64; }
+    public static SimpleKeyCodec<Integer> int32() { return INT32; }
+    public static SimpleKeyCodec<Short> int16() { return INT16; }
+    public static SimpleKeyCodec<Byte> int8() { return INT8; }
+    public static SimpleKeyCodec<Boolean> bool() { return BOOL; }
+    public static SimpleKeyCodec<UUID> uuid() { return UUID_CODEC; }
+
+    public static boolean isSimpleKeyType(Class<?> type) {
+        return type == String.class || type == byte[].class
+                || type == Long.class || type == long.class
+                || type == Integer.class || type == int.class
+                || type == Short.class || type == short.class
+                || type == Byte.class || type == byte.class
+                || type == Boolean.class || type == boolean.class
+                || type == UUID.class;
+    }
+
+    @SuppressWarnings("unchecked")
+    public static <T> SimpleKeyCodec<T> forSimpleKeyClass(Class<T> type) {
+        Objects.requireNonNull(type, "keyType");
+        if (type == String.class) return (SimpleKeyCodec<T>) UTF8;
+        if (type == byte[].class) return (SimpleKeyCodec<T>) BYTES;
+        if (type == Long.class || type == long.class) return (SimpleKeyCodec<T>) INT64;
+        if (type == Integer.class || type == int.class) return (SimpleKeyCodec<T>) INT32;
+        if (type == Short.class || type == short.class) return (SimpleKeyCodec<T>) INT16;
+        if (type == Byte.class || type == byte.class) return (SimpleKeyCodec<T>) INT8;
+        if (type == Boolean.class || type == boolean.class) return (SimpleKeyCodec<T>) BOOL;
+        if (type == UUID.class) return (SimpleKeyCodec<T>) UUID_CODEC;
+        throw new IllegalArgumentException(
+                "StateStore primary keys must be a simple type (String, byte[], Long, Integer, Short, Byte, Boolean, or UUID), not "
+                        + type.getName() + "; class instances are supported on Feed keys, not StateStore keys");
+    }
+
+    public static <T> SimpleKeyCodec<T> requireSimpleKeyCodec(Codec<T> codec) {
+        Objects.requireNonNull(codec, "keyCodec");
+        if (codec instanceof SimpleKeyCodec<T> simple) return simple;
+        throw new IllegalArgumentException(
+                "StateStore primary keys must use a simple-key Codec (Codecs.utf8(), bytes(), int64(), int32(), int16(), int8(), bool(), or uuid()); "
+                        + "class/object codecs are supported on Feed keys, not StateStore keys");
     }
 
     /** Jackson-mapped objects. */

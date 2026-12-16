@@ -75,7 +75,7 @@ public final class StateStore<K, V> implements ScopedRef {
             Transport transport, String name, Codec<K> keyCodec, Codec<V> payloadCodec, String defaultKey) {
         this.transport = Objects.requireNonNull(transport);
         this.name = name;
-        this.keyCodec = Objects.requireNonNull(keyCodec, "keyCodec");
+        this.keyCodec = Codecs.requireSimpleKeyCodec(keyCodec);
         this.payloadCodec = Objects.requireNonNull(payloadCodec, "payloadCodec");
         this.defaultKey = defaultKey;
     }
@@ -141,9 +141,19 @@ public final class StateStore<K, V> implements ScopedRef {
         });
     }
 
-    /** {@link #view(Codec, Codec)} by classes. */
+    /** {@link #view(Codec, Codec)} by classes; {@code keyType} must be a simple key type. */
     public <K2, V2> StateStore<K2, V2> view(Class<K2> keyType, Class<V2> payloadType) {
-        return view(Codecs.forClass(keyType), Codecs.forClass(payloadType));
+        return view(Codecs.forSimpleKeyClass(keyType), Codecs.forClass(payloadType));
+    }
+
+    /** Rebind only the payload class while keeping the current simple key codec. */
+    public <V2> StateStore<K, V2> viewPayload(Class<V2> payloadType) {
+        return view(keyCodec, Codecs.forClass(payloadType));
+    }
+
+    /** Rebind only the payload codec while keeping the current simple key codec. */
+    public <V2> StateStore<K, V2> viewPayload(Codec<V2> payloadCodec) {
+        return view(keyCodec, payloadCodec);
     }
 
     /**

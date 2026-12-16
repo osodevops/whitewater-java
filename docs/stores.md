@@ -52,9 +52,9 @@ StateStore<String, byte[]> raw =
 StateStore<String, Employee> typed =
         accounts.stateStore("employees", Employee.class);
 
-// Key class too — object keys work the same way:
-StateStore<UserKey, Employee> keyed =
-        accounts.stateStore("employees", UserKey.class, Employee.class);
+// Simple scalar primary keys — String (default), byte[], Long, Integer, Short, Byte, Boolean, or UUID:
+StateStore<Long, Employee> byId =
+        accounts.stateStore("employees", Long.class, Employee.class);
 
 // Protobuf / Avro payloads — optional codec modules (see below):
 StateStore<String, User> proto =
@@ -72,11 +72,20 @@ already prefixed passes through verbatim. `accounts.resolve("employees")`
 composes the full name for `Commands.of()` or a `Scoped.absolute`
 reference.
 
-`Codecs` ships `utf8()`, `bytes()`, `json(Class)`/`json(TypeReference)`,
-`jsonTree()`, `of(encoder, decoder)` for anything else, and
-`forClass(Class)` — the mapping the `Class` overloads use.
-`store.view(Other.class)` or `store.view(otherCodecs)` rebinds the same
-store — no wire call.
+**Simple primary keys only:** StateStore lookups (`get`, `put`, `delete`,
+`iterate`) match on exact wire bytes, so primary keys must be a simple
+scalar type (`String`, `byte[]`, `Long`, `Integer`, `Short`, `Byte`,
+`Boolean`, or `UUID`) bound via a `SimpleKeyCodec`. Passing a POJO/record
+class or `Codecs.json(...)` as a StateStore key is rejected at bind time
+to prevent silent key-identity mismatches from field ordering or schema
+evolution (class instances remain supported on **Feed** keys).
+
+`Codecs` ships `utf8()`, `bytes()`, `int64()`, `int32()`, `int16()`,
+`int8()`, `bool()`, `uuid()`, `json(Class)`/`json(TypeReference)`,
+`jsonTree()`, `of(encoder, decoder)` for payload formats, and
+`forClass(Class)` — the mapping the payload `Class` overloads use.
+`store.viewPayload(Other.class)` or `store.view(simpleKeyCodec, payloadCodec)`
+rebinds the same store — no wire call.
 
 ### Schema codecs — protobuf and Avro
 

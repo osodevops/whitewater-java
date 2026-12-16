@@ -463,4 +463,51 @@ class StateStoreTest {
         assertEquals("P666", n6.get("passport").get("value").asText());
         assertEquals("qa", n6.get("department").get("value").asText());
     }
+
+    record ObjectKey(String tenant, long id) {}
+    record SampleValue(String name) {}
+
+    @Test
+    void rejectsClassInstanceKeysOnStateStoresWhileAllowingSimpleKeysAndFeedObjectKeys() {
+        var accounts = client.domain("accounts");
+        var ex = assertThrows(IllegalArgumentException.class,
+                () -> accounts.stateStore("employees", ObjectKey.class, SampleValue.class));
+        assertTrue(ex.getMessage().contains("simple type"));
+        assertTrue(ex.getMessage().contains("Feed keys"));
+
+        assertThrows(IllegalArgumentException.class,
+                () -> accounts.stateStore("employees", Codecs.json(ObjectKey.class), Codecs.json(SampleValue.class)));
+        assertThrows(IllegalArgumentException.class,
+                () -> accounts.stateStore("employees", Codecs.of(k -> new byte[0], b -> new ObjectKey("", 0)), Codecs.utf8()));
+
+        var strStore = accounts.stateStore("employees", SampleValue.class);
+        assertThrows(IllegalArgumentException.class,
+                () -> strStore.view(ObjectKey.class, SampleValue.class));
+        assertThrows(IllegalArgumentException.class,
+                () -> strStore.view(Codecs.json(ObjectKey.class), Codecs.json(SampleValue.class)));
+        assertThrows(IllegalArgumentException.class,
+                () -> client.stateStores().define(
+                        StateStoreSpec.named("accounts.employees"), null, ObjectKey.class, SampleValue.class));
+
+        assertEquals("accounts.employees", accounts.stateStore("employees", String.class, SampleValue.class).name());
+        assertEquals("accounts.employees", accounts.stateStore("employees", byte[].class, SampleValue.class).name());
+        assertEquals("accounts.employees", accounts.stateStore("employees", Long.class, SampleValue.class).name());
+        assertEquals("accounts.employees", accounts.stateStore("employees", Integer.class, SampleValue.class).name());
+        assertEquals("accounts.employees", accounts.stateStore("employees", Short.class, SampleValue.class).name());
+        assertEquals("accounts.employees", accounts.stateStore("employees", Byte.class, SampleValue.class).name());
+        assertEquals("accounts.employees", accounts.stateStore("employees", Boolean.class, SampleValue.class).name());
+        assertEquals("accounts.employees", accounts.stateStore("employees", java.util.UUID.class, SampleValue.class).name());
+        assertEquals("accounts.employees", strStore.viewPayload(byte[].class).name());
+
+        assertEquals(42L, Codecs.int64().decode(Codecs.int64().encode(42L)));
+        assertEquals(-7, Codecs.int32().decode(Codecs.int32().encode(-7)));
+        assertEquals((short) 12, Codecs.int16().decode(Codecs.int16().encode((short) 12)));
+        assertEquals((byte) 9, Codecs.int8().decode(Codecs.int8().encode((byte) 9)));
+        assertEquals(true, Codecs.bool().decode(Codecs.bool().encode(true)));
+        var id = java.util.UUID.randomUUID();
+        assertEquals(id, Codecs.uuid().decode(Codecs.uuid().encode(id)));
+
+        // Feeds continue to support class instances as keys
+        assertEquals("accounts.events", accounts.feed("events", ObjectKey.class, SampleValue.class).name());
+    }
 }
