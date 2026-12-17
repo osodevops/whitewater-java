@@ -8,6 +8,7 @@ import dev.whitewater.model.FeedSchema;
 import dev.whitewater.model.ExhaustedPolicy;
 import dev.whitewater.model.Extractor;
 import dev.whitewater.model.GrantEffect;
+import dev.whitewater.model.HistoryPolicy;
 import dev.whitewater.model.IndexCollation;
 import dev.whitewater.model.IndexConsistency;
 import dev.whitewater.model.IndexPredicate;
@@ -609,5 +610,83 @@ public final class Commands {
         return add(node("report_storage_node_capacity")
                 .put("node", node)
                 .set("capacity", Objects.requireNonNull(capacity).toWire()));
+    }
+
+    /** Set a History Policy on a Domain (inherited by every Feed it owns). */
+    public Commands setHistoryPolicyOnDomain(String domain, HistoryPolicy policy) {
+        ObjectNode scope = Transport.json().createObjectNode()
+                .put("kind", "domain")
+                .put("name", Objects.requireNonNull(domain, "domain"));
+        ObjectNode cmd = node("set_history_policy");
+        cmd.set("scope", scope);
+        cmd.set("policy", Objects.requireNonNull(policy, "policy").toWire());
+        return add(cmd);
+    }
+
+    /** Set a History Policy override on a Feed. */
+    public Commands setHistoryPolicyOnFeed(String feed, HistoryPolicy policy) {
+        ObjectNode scope = Transport.json().createObjectNode()
+                .put("kind", "feed")
+                .put("name", Objects.requireNonNull(feed, "feed"));
+        ObjectNode cmd = node("set_history_policy");
+        cmd.set("scope", scope);
+        cmd.set("policy", Objects.requireNonNull(policy, "policy").toWire());
+        return add(cmd);
+    }
+
+    /** Clear a declared History Policy on a Domain. */
+    public Commands clearHistoryPolicyOnDomain(String domain) {
+        ObjectNode scope = Transport.json().createObjectNode()
+                .put("kind", "domain")
+                .put("name", Objects.requireNonNull(domain, "domain"));
+        ObjectNode cmd = node("clear_history_policy");
+        cmd.set("scope", scope);
+        return add(cmd);
+    }
+
+    /** Clear a declared History Policy override on a Feed. */
+    public Commands clearHistoryPolicyOnFeed(String feed) {
+        ObjectNode scope = Transport.json().createObjectNode()
+                .put("kind", "feed")
+                .put("name", Objects.requireNonNull(feed, "feed"));
+        ObjectNode cmd = node("clear_history_policy");
+        cmd.set("scope", scope);
+        return add(cmd);
+    }
+
+    /** Place a legal hold on a Feed (blocks retention expiry, erasure, and drop). */
+    public Commands setLegalHold(String feed, String reason) {
+        ObjectNode cmd = node("set_legal_hold").put("feed", Objects.requireNonNull(feed, "feed"));
+        if (reason != null) {
+            cmd.put("reason", reason);
+        } else {
+            cmd.putNull("reason");
+        }
+        return add(cmd);
+    }
+
+    /** Place a legal hold on a Feed without a reason string. */
+    public Commands setLegalHold(String feed) {
+        return setLegalHold(feed, null);
+    }
+
+    /** Remove a legal hold from a Feed. */
+    public Commands dropLegalHold(String feed) {
+        return add(node("drop_legal_hold").put("feed", Objects.requireNonNull(feed, "feed")));
+    }
+
+    /** Cryptographically erase an encrypted Feed. */
+    public Commands eraseFeed(String feed) {
+        return add(node("erase_feed").put("feed", Objects.requireNonNull(feed, "feed")));
+    }
+
+    /** List declared History Policies. */
+    public Commands showHistoryPolicies() {
+        return add(node("show").put("kind", "history_policies"));
+    }
+
+    /** List active Legal Holds. */
+    public Commands showLegalHolds() {
+        return add(node("show").put("kind", "legal_holds"));
     }
 }

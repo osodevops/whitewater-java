@@ -8,6 +8,7 @@ import dev.whitewater.model.ExhaustedDisposition;
 import dev.whitewater.model.ExhaustedPolicy;
 import dev.whitewater.model.Extractor;
 import dev.whitewater.model.GrantEffect;
+import dev.whitewater.model.HistoryPolicy;
 import dev.whitewater.model.IndexConsistency;
 import dev.whitewater.model.IndexPredicate;
 import dev.whitewater.model.NodeCapabilities;
@@ -457,5 +458,36 @@ class CommandsTest {
         assertThrows(IllegalArgumentException.class, () -> Commands.of().createFeed("trailing."));
         assertThrows(IllegalArgumentException.class, () -> Commands.of().createWriter("bad name!", "a.b"));
         assertThrows(IllegalArgumentException.class, () -> Commands.of().defineIndex("x.y", "a.b", List.of()));
+    }
+
+    @Test
+    void historyPolicyLegalHoldAndEraseFeedWireShapes() {
+        var cmds = Commands.of()
+                .setHistoryPolicyOnDomain("orders", HistoryPolicy.of(1_800_000_000_000L, 604_800_000_000_000L, 50_000_000_000L))
+                .setHistoryPolicyOnFeed("orders.events", HistoryPolicy.expireAfterNs(86_400_000_000_000L))
+                .clearHistoryPolicyOnDomain("orders")
+                .clearHistoryPolicyOnFeed("orders.events")
+                .setLegalHold("orders.events", "litigation-2026")
+                .dropLegalHold("orders.events")
+                .eraseFeed("orders.pii")
+                .showHistoryPolicies()
+                .showLegalHolds()
+                .build();
+
+        assertEquals(9, cmds.size());
+        assertEquals("set_history_policy", cmds.get(0).get("command").asText());
+        assertEquals("domain", cmds.get(0).get("scope").get("kind").asText());
+        assertEquals("orders", cmds.get(0).get("scope").get("name").asText());
+        assertEquals(604_800_000_000_000L, cmds.get(0).get("policy").get("expire_after_ns").asLong());
+        assertEquals("feed", cmds.get(1).get("scope").get("kind").asText());
+        assertEquals("clear_history_policy", cmds.get(2).get("command").asText());
+        assertEquals("clear_history_policy", cmds.get(3).get("command").asText());
+        assertEquals("set_legal_hold", cmds.get(4).get("command").asText());
+        assertEquals("litigation-2026", cmds.get(4).get("reason").asText());
+        assertEquals("drop_legal_hold", cmds.get(5).get("command").asText());
+        assertEquals("erase_feed", cmds.get(6).get("command").asText());
+        assertEquals("orders.pii", cmds.get(6).get("feed").asText());
+        assertEquals("history_policies", cmds.get(7).get("kind").asText());
+        assertEquals("legal_holds", cmds.get(8).get("kind").asText());
     }
 }
