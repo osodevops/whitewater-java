@@ -225,7 +225,7 @@ try (var reader = shop.createReader("orders")
   `forEachWhile` stops on a `false` return leaving the in-flight page
   unacked so its tail replays. The loop paces empty fetches on the
   server's `retry_after_ms`.
-- `maxPageSize` bounds each `fetch` page (default 128).
+- `maxPageSize` bounds each `fetch` page (default 1000, `Reader.DEFAULT_MAX_PAGE_SIZE`).
 - `.declare()` creates the catalog row without opening a session —
   useful for provisioning ahead of consumers.
 - The same shape exists for producers:

@@ -25,6 +25,20 @@ public class WhitewaterException extends RuntimeException {
         return code;
     }
 
+    /**
+     * True when a create was refused because the resource is already
+     * declared ({@code resource.exists}). Servers that predate the code
+     * sent only the message, so a code-less refusal falls back to the
+     * server's exact refusal prefix — never a loose text match.
+     */
+    public boolean isAlreadyExists() {
+        if (code != null) {
+            return "resource.exists".equals(code);
+        }
+        String message = getMessage();
+        return message != null && message.contains("resource already exists: ");
+    }
+
     /** A Writer/Reader session epoch was superseded; reopen the session. */
     public static class StaleSession extends WhitewaterException {
         public StaleSession(int status, String code, String message) {
@@ -64,6 +78,17 @@ public class WhitewaterException extends RuntimeException {
     public static class Refused extends WhitewaterException {
         public Refused(int status, String code, String message) {
             super(status, code, message);
+        }
+    }
+
+    /**
+     * A binary page or stored record frame failed validation (checksum,
+     * magic, or bounds). Never retried silently: the bytes are not a
+     * trustworthy record.
+     */
+    public static class CorruptFrame extends WhitewaterException {
+        public CorruptFrame(String message) {
+            super(0, "frame.corrupt", message);
         }
     }
 

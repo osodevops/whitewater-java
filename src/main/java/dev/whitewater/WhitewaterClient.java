@@ -40,7 +40,7 @@ public final class WhitewaterClient implements AutoCloseable {
     public static final String SPEC_VERSION = "1.0.0";
     public static final int PROTOCOL_MAJOR = 1;
 
-    private static final int SUBSCRIBE_CAPACITY = 128;
+    private static final int SUBSCRIBE_CAPACITY = Reader.DEFAULT_MAX_PAGE_SIZE;
 
     private final Transport transport;
     private final Executor executor;

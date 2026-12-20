@@ -114,7 +114,7 @@ class FeedTest {
                     && (body.contains("CREATE WRITER") || body.contains("CREATE READER"))) {
                 status = 400;
                 return """
-                        {"error": "resource already exists", "code": "conflict"}""";
+                        {"error": "resource already exists: Writer orders.ingest", "code": "resource.exists"}""";
             }
             return COMMANDS_OK;
         }
@@ -193,6 +193,17 @@ class FeedTest {
     @AfterEach
     void tearDown() {
         server.stop(0);
+    }
+
+    /** An explicit ack or an ack piggybacked on a later fetch. */
+    private boolean progressCommitted() {
+        for (int i = 0; i < paths.size(); i++) {
+            if (paths.get(i).equals("/v1/readers/ack")
+                    || paths.get(i).equals("/v1/readers/fetch") && bodies.get(i).contains("\"ack_cursor\"")) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private JsonNode lastBody(String path) throws IOException {
@@ -335,6 +346,7 @@ class FeedTest {
     void appendBatchSerializesEveryEvent() throws Exception {
         FeedWriter<String, Order> writer =
                 client.feed("orders.events", Order.class).writer("orders.ingest");
+        writer.raw().jsonAppends();     // this test inspects the JSON wire form
 
         var result = writer.appendAll(List.of(
                 FeedEvent.of("o1", new Order("o1", 1)),
@@ -423,10 +435,10 @@ class FeedTest {
             // ack follows onRecords on the polling thread — wait for it
             // while the subscription is still open rather than racing close()
             long deadline = System.currentTimeMillis() + 5_000;
-            while (!paths.contains("/v1/readers/ack") && System.currentTimeMillis() < deadline) {
+            while (!progressCommitted() && System.currentTimeMillis() < deadline) {
                 Thread.sleep(20);
             }
-            assertTrue(paths.contains("/v1/readers/ack"), "progress committed");
+            assertTrue(progressCommitted(), "progress committed");
         }
         assertTrue(paths.contains("/v1/readers/close"), "session released");
     }

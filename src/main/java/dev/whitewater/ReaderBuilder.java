@@ -38,7 +38,7 @@ public final class ReaderBuilder<K, V> {
     private final Feed<K, V> feed;
     private String readerId;
     private ReaderStart start = ReaderStart.beginning();
-    private int maxPageSize = 128;
+    private int maxPageSize = Reader.DEFAULT_MAX_PAGE_SIZE;
 
     ReaderBuilder(WhitewaterClient client, Feed<K, V> feed) {
         this.client = Objects.requireNonNull(client);

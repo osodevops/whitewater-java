@@ -130,7 +130,21 @@ reader.close();                             // releases the session fence
 
 `readerStartPoint` applies only when the Reader is *first declared* —
 an existing `readerId` resumes its acknowledged frontier
-(`auto.offset.reset` semantics). `reader.listen(m -> handle(m))` runs
+(`auto.offset.reset` semantics).
+
+`reader.fetchAndAck()` acknowledges the previous page (call it once
+that page is fully processed) and fetches the next in **one** round
+trip — the `forEach`/`listen` pumps and `domain.subscribe` use it
+automatically. Each page costs a durable progress commit, so page size
+drives throughput: on a three-Node development Riverbed a durable
+Reader drained ~20k records/s at `maxPageSize(2048)` and ~60k/s at
+`10000` (the server maximum), while small pages bound you to a few
+hundred records/s. Consumers, subscriptions and Reader builders default
+to `Reader.DEFAULT_MAX_PAGE_SIZE` (1000). Smaller pages only buy finer-grained replay after a
+crash. Fetches arrive as binary frames that are CRC-checked (including
+LZ4-compressed records) and the session stays on the Node that opened
+it, failing over with the identical request if that Node is
+unreachable. `reader.listen(m -> handle(m))` runs
 the same fetch→ack cycle on an SDK-owned thread and returns a `Pump`
 handle (`failure()` surfaces handler errors; `close()` stops cleanly
 with the last page unacked → replayed).
@@ -208,8 +222,19 @@ committed identity), `cursor()`, `deduplicated()`, and server
 Under the hood a daemon sender coalesces queued records into
 `append-batch` commits — you never think about batching. Tune the
 tradeoff on the builder: `linger(Duration)` (how long a batch stays
-open for more records, default 5ms) and `maxBatchRecords(int)` (flush
-early at a size bound, default 256). The session's fencing epoch binds
+open for more records, default 5ms), `maxBatchRecords(int)` (flush
+early at a size bound, default 256), and `maxInFlight(int)` (concurrent
+commits, default 4 — records sharing a Key never ride two in-flight
+commits, so per-Key order holds at any depth). Commits travel as binary
+frames by default (`jsonAppends()` opts back into JSON + base64); on a
+three-Node development Riverbed binary raised `write()` throughput from
+~65k to ~105k records/s. Batches go straight to the Node that owns each
+range: the SDK learns which configured endpoint is which Node from each
+endpoint's `/health` identity, refreshes its route table when a reply
+reports a split, merge or owner move, and sends anything it cannot map to
+any Node, which forwards. Every record gets its `request_id` when it is queued,
+so the sender's own retries after an ambiguous reply deduplicate rather
+than append twice. The session's fencing epoch binds
 lazily on the first write — an idle handle holds no epoch — and
 `close()` flushes queued writes before returning, so use
 try-with-resources or a shutdown hook.

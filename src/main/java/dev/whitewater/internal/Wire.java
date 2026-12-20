@@ -440,57 +440,189 @@ public final class Wire {
         return page.position() == page.capacity() ? page.array() : Arrays.copyOf(page.array(), page.position());
     }
 
+    private static final int MAX_PAGE_RECORDS = 65_536;
+    private static final int MAX_FRAME_BYTES = 64 * 1024 * 1024;
+
+    /**
+     * Decode one binary fetch page ({@code application/vnd.whitewater.frames}):
+     * {@code u32le count}, {@code u32le next_len} + next cursor, then per
+     * record {@code u32le cursor_len} + cursor + {@code u32le frame_len} +
+     * the stored frame. Every frame is CRC-checked; FSR1, FSR2 and LZ4
+     * FSR3 frames decode, and anything else fails closed with
+     * {@link dev.whitewater.WhitewaterException.CorruptFrame}.
+     */
     public static TemporaryFetchPage decodeFramePage(byte[] bytes) {
-        java.nio.ByteBuffer buf = java.nio.ByteBuffer.wrap(bytes).order(java.nio.ByteOrder.LITTLE_ENDIAN);
-        int count = buf.getInt();
-        int nextLen = buf.getInt();
-        String nextStr = "";
-        if (nextLen > 0) {
-            int pos = buf.position();
-            nextStr = new String(bytes, pos, nextLen, java.nio.charset.StandardCharsets.ISO_8859_1);
-            buf.position(pos + nextLen);
-        }
-        List<FeedRecord> out = new ArrayList<>(Math.max(0, count));
-        for (int i = 0; i < count; i++) {
-            buf.order(java.nio.ByteOrder.LITTLE_ENDIAN);
-            int curLen = buf.getInt();
-            int curPos = buf.position();
-            String cur = new String(bytes, curPos, curLen, java.nio.charset.StandardCharsets.ISO_8859_1);
-            buf.position(curPos + curLen);
-            int frameLen = buf.getInt();
-            int frameStart = buf.position();
-            buf.order(java.nio.ByteOrder.BIG_ENDIAN);
-            buf.position(frameStart + 8);
-            UUID msgId = new UUID(buf.getLong(), buf.getLong());
-            UUID prodId = new UUID(buf.getLong(), buf.getLong());
-            long seq = buf.getLong();
-            long eventTimeNs = buf.getLong();
-            long ingestTimeNs = buf.getLong();
-            int keyLen = buf.getInt();
-            int valLen = buf.getInt();
-            int metaCount = Short.toUnsignedInt(buf.getShort());
-            int kvPos = buf.position();
-            byte[] key = Arrays.copyOfRange(bytes, kvPos, kvPos + keyLen);
-            byte[] val = Arrays.copyOfRange(bytes, kvPos + keyLen, kvPos + keyLen + valLen);
-            buf.position(kvPos + keyLen + valLen);
-            Map<String, byte[]> meta = metaCount == 0 ? Map.of() : new LinkedHashMap<>();
-            for (int m = 0; m < metaCount; m++) {
-                int nLen = Short.toUnsignedInt(buf.getShort());
-                int vLen = buf.getInt();
-                int mp = buf.position();
-                String mName = new String(bytes, mp, nLen, java.nio.charset.StandardCharsets.UTF_8);
-                byte[] vb = Arrays.copyOfRange(bytes, mp + nLen, mp + nLen + vLen);
-                buf.position(mp + nLen + vLen);
-                meta.put(mName, vb);
+        try {
+            java.nio.ByteBuffer le = java.nio.ByteBuffer.wrap(bytes).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+            int count = le.getInt();
+            if (count < 0 || count > MAX_PAGE_RECORDS) {
+                throw corrupt("record count out of bounds");
             }
-            out.add(new FeedRecord(
-                    new Cursor(cur), msgId, prodId, seq, eventTimeNs, ingestTimeNs,
-                    key, val, meta));
-            buf.position(frameStart + frameLen);
+            String next = leString(le, bytes);
+            List<FeedRecord> out = new ArrayList<>(count);
+            for (int i = 0; i < count; i++) {
+                String cursor = leString(le, bytes);
+                int frameLen = le.getInt();
+                if (frameLen < 8 || frameLen > le.remaining()) {
+                    throw corrupt("frame length out of bounds");
+                }
+                int frameStart = le.position();
+                out.add(decodeStoredFrame(bytes, frameStart, frameLen, new Cursor(cursor)));
+                le.position(frameStart + frameLen);
+            }
+            if (le.hasRemaining()) {
+                throw corrupt("trailing bytes in page");
+            }
+            return new TemporaryFetchPage(out, next.isEmpty() ? null : new Cursor(next));
+        } catch (java.nio.BufferUnderflowException | IndexOutOfBoundsException e) {
+            throw corrupt("truncated page");
         }
-        return new TemporaryFetchPage(
-                out,
-                nextStr.isEmpty() ? null : new Cursor(nextStr));
+    }
+
+    private static String leString(java.nio.ByteBuffer le, byte[] bytes) {
+        int len = le.getInt();
+        if (len < 0 || len > le.remaining()) {
+            throw corrupt("string length out of bounds");
+        }
+        int at = le.position();
+        le.position(at + len);
+        return new String(bytes, at, len, java.nio.charset.StandardCharsets.UTF_8);
+    }
+
+    /** One stored frame: {@code u32be body_len + body + u32be crc32(body)}. */
+    static FeedRecord decodeStoredFrame(byte[] bytes, int off, int len, Cursor cursor) {
+        java.nio.ByteBuffer be = java.nio.ByteBuffer.wrap(bytes).order(java.nio.ByteOrder.BIG_ENDIAN);
+        int bodyLen = be.getInt(off);
+        if (bodyLen < 4 || bodyLen > MAX_FRAME_BYTES || bodyLen != len - 8) {
+            throw corrupt("frame length mismatch");
+        }
+        int bodyOff = off + 4;
+        java.util.zip.CRC32 crc = new java.util.zip.CRC32();
+        crc.update(bytes, bodyOff, bodyLen);
+        if ((int) crc.getValue() != be.getInt(bodyOff + bodyLen)) {
+            throw corrupt("frame checksum mismatch");
+        }
+        if (hasMagic(bytes, bodyOff, 'F', 'S', 'R', '3')) {
+            int decodedLen = be.getInt(bodyOff + 4);
+            if (decodedLen < 4 || decodedLen > MAX_FRAME_BYTES) {
+                throw corrupt("lz4 decoded length out of bounds");
+            }
+            byte[] decoded = new byte[decodedLen];
+            int produced = lz4BlockDecompress(bytes, bodyOff + 8, bodyOff + bodyLen, decoded);
+            if (produced != decodedLen || !hasMagic(decoded, 0, 'F', 'S', 'R', '2')) {
+                throw corrupt("lz4 payload is not a record frame");
+            }
+            return decodeFrameBody(decoded, 0, decodedLen, cursor);
+        }
+        return decodeFrameBody(bytes, bodyOff, bodyLen, cursor);
+    }
+
+    private static boolean hasMagic(byte[] b, int at, char c0, char c1, char c2, char c3) {
+        return b.length >= at + 4 && b[at] == c0 && b[at + 1] == c1 && b[at + 2] == c2 && b[at + 3] == c3;
+    }
+
+    private static FeedRecord decodeFrameBody(byte[] bytes, int off, int len, Cursor cursor) {
+        boolean legacy = hasMagic(bytes, off, 'F', 'S', 'R', '1');
+        if (!legacy && !hasMagic(bytes, off, 'F', 'S', 'R', '2')) {
+            throw corrupt("unknown frame magic");
+        }
+        java.nio.ByteBuffer buf = java.nio.ByteBuffer.wrap(bytes, off, len).slice();
+        buf.position(4);
+        UUID messageId = new UUID(buf.getLong(), buf.getLong());
+        UUID producerId = new UUID(buf.getLong(), buf.getLong());
+        long sequence = buf.getLong();
+        long eventTimeNs;
+        long ingestTimeNs;
+        if (legacy) {
+            long ms = buf.getLong();
+            eventTimeNs = ms > Long.MAX_VALUE / 1_000_000L ? Long.MAX_VALUE : ms * 1_000_000L;
+            ingestTimeNs = eventTimeNs;
+        } else {
+            eventTimeNs = buf.getLong();
+            ingestTimeNs = buf.getLong();
+        }
+        int keyLen = buf.getInt();
+        int valueLen = buf.getInt();
+        int metaCount = Short.toUnsignedInt(buf.getShort());
+        if (keyLen < 0 || valueLen < 0 || (long) keyLen + valueLen > buf.remaining()) {
+            throw corrupt("key/payload length out of bounds");
+        }
+        byte[] key = new byte[keyLen];
+        buf.get(key);
+        byte[] value = new byte[valueLen];
+        buf.get(value);
+        Map<String, byte[]> meta = metaCount == 0 ? Map.of() : new LinkedHashMap<>();
+        for (int m = 0; m < metaCount; m++) {
+            int nameLen = Short.toUnsignedInt(buf.getShort());
+            int metaLen = buf.getInt();
+            if (metaLen < 0 || (long) nameLen + metaLen > buf.remaining()) {
+                throw corrupt("metadata length out of bounds");
+            }
+            byte[] name = new byte[nameLen];
+            buf.get(name);
+            byte[] metaValue = new byte[metaLen];
+            buf.get(metaValue);
+            meta.put(new String(name, java.nio.charset.StandardCharsets.UTF_8), metaValue);
+        }
+        if (buf.hasRemaining()) {
+            throw corrupt("trailing bytes in frame");
+        }
+        return new FeedRecord(cursor, messageId, producerId, sequence, eventTimeNs, ingestTimeNs,
+                key, value, meta);
+    }
+
+    /** LZ4 block-format decompression into {@code dst}; returns bytes produced. */
+    static int lz4BlockDecompress(byte[] src, int sp, int end, byte[] dst) {
+        int dp = 0;
+        try {
+            while (sp < end) {
+                int token = src[sp++] & 0xFF;
+                int literals = token >>> 4;
+                if (literals == 15) {
+                    int b;
+                    do {
+                        b = src[sp++] & 0xFF;
+                        literals += b;
+                    } while (b == 255);
+                }
+                if (literals > end - sp || literals > dst.length - dp) {
+                    throw corrupt("lz4 literal run out of bounds");
+                }
+                System.arraycopy(src, sp, dst, dp, literals);
+                sp += literals;
+                dp += literals;
+                if (sp >= end) {
+                    break;
+                }
+                int offset = (src[sp] & 0xFF) | ((src[sp + 1] & 0xFF) << 8);
+                sp += 2;
+                if (offset == 0 || offset > dp) {
+                    throw corrupt("lz4 match offset out of bounds");
+                }
+                int matchLen = token & 0x0F;
+                if (matchLen == 15) {
+                    int b;
+                    do {
+                        b = src[sp++] & 0xFF;
+                        matchLen += b;
+                    } while (b == 255);
+                }
+                matchLen += 4;
+                if (matchLen > dst.length - dp) {
+                    throw corrupt("lz4 match out of bounds");
+                }
+                for (int from = dp - offset, stop = dp + matchLen; dp < stop; ) {
+                    dst[dp++] = dst[from++];
+                }
+            }
+        } catch (ArrayIndexOutOfBoundsException e) {
+            throw corrupt("truncated lz4 block");
+        }
+        return dp;
+    }
+
+    private static dev.whitewater.WhitewaterException.CorruptFrame corrupt(String detail) {
+        return new dev.whitewater.WhitewaterException.CorruptFrame("binary fetch page corrupt: " + detail);
     }
 
     public static dev.whitewater.Writer.BatchResult decodeBatchResult(byte[] bytes) {

@@ -45,7 +45,7 @@ public final class FeedConsumer<K, V> implements AutoCloseable {
     private final String readerName;
 
     private ReaderStart start = ReaderStart.beginning();
-    private int maxPageSize = 128;
+    private int maxPageSize = Reader.DEFAULT_MAX_PAGE_SIZE;
     private Duration initialBackoff = Duration.ofMillis(250);
     private Duration maxBackoff = Duration.ofSeconds(30);
     private Consumer<FeedMessage<K, V>> onRecord;
@@ -73,7 +73,7 @@ public final class FeedConsumer<K, V> implements AutoCloseable {
         return this;
     }
 
-    /** Max records delivered per page (default 128). */
+    /** Max records delivered per page (default {@link Reader#DEFAULT_MAX_PAGE_SIZE}). */
     public FeedConsumer<K, V> maxPageSize(int maxPageSize) {
         this.maxPageSize = maxPageSize;
         return this;

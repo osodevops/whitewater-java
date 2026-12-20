@@ -23,6 +23,8 @@ public final class WriterBuilder<K, V> {
     private String writerId;
     private java.time.Duration linger = FeedWriter.DEFAULT_LINGER;
     private int maxBatchRecords = FeedWriter.DEFAULT_MAX_BATCH_RECORDS;
+    private int maxInFlight = FeedWriter.DEFAULT_MAX_IN_FLIGHT;
+    private boolean jsonAppends;
 
     WriterBuilder(WhitewaterClient client, Feed<K, V> feed) {
         this.client = Objects.requireNonNull(client);
@@ -61,6 +63,30 @@ public final class WriterBuilder<K, V> {
         return this;
     }
 
+    /** Most commits {@link FeedWriter#write} runs concurrently. Records
+     * sharing a Key never ride two in-flight commits, so per-Key order
+     * holds at any depth. Default 4. */
+    public WriterBuilder<K, V> maxInFlight(int maxInFlight) {
+        if (maxInFlight < 1) {
+            throw new IllegalArgumentException("maxInFlight must be >= 1");
+        }
+        this.maxInFlight = maxInFlight;
+        return this;
+    }
+
+    /** Binary FSA1 commit frames — the default; kept for explicitness. */
+    public WriterBuilder<K, V> binaryAppends() {
+        this.jsonAppends = false;
+        return this;
+    }
+
+    /** Send commits as JSON + base64 instead of binary frames (debugging,
+     * or a proxy that only passes JSON). */
+    public WriterBuilder<K, V> jsonAppends() {
+        this.jsonAppends = true;
+        return this;
+    }
+
     /**
      * Declare the Writer in the catalog without opening a session —
      * fails when the name is already declared.
@@ -78,8 +104,11 @@ public final class WriterBuilder<K, V> {
         var id = requireId();
         feed.ensureWriter(id);
         var writer = client.writer(id);
+        if (jsonAppends) {
+            writer.jsonAppends();
+        }
         writer.ensureOpen();    // the .open() contract: bind the epoch now, fail fast
-        return new FeedWriter<>(writer, feed.keyCodec(), feed.valueCodec(), linger, maxBatchRecords);
+        return new FeedWriter<>(writer, feed.keyCodec(), feed.valueCodec(), linger, maxBatchRecords, maxInFlight);
     }
 
     private String requireId() {

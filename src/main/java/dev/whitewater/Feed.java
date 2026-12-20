@@ -284,11 +284,8 @@ public final class Feed<K, V> implements ScopedRef {
         client.transport().schemaRegistry().registerWriterFeed(writerName, name);
         try {
             client.createWriter(writerName, name);
-        } catch (WhitewaterException.Refused | WhitewaterException.Unavailable e) {
-            // The server can surface "already exists" on either subtype
-            // depending on whether the Control Plane verdict or the local
-            // catalog answered.
-            if (!String.valueOf(e.getMessage()).contains("exists")) {
+        } catch (WhitewaterException e) {
+            if (!e.isAlreadyExists()) {
                 throw e;
             }
         }
@@ -298,8 +295,8 @@ public final class Feed<K, V> implements ScopedRef {
     void ensureReader(String readerName, ReaderStart start) {
         try {
             client.createReader(readerName, name, start);
-        } catch (WhitewaterException.Refused | WhitewaterException.Unavailable e) {
-            if (!String.valueOf(e.getMessage()).contains("exists")) {
+        } catch (WhitewaterException e) {
+            if (!e.isAlreadyExists()) {
                 throw e;
             }
         }

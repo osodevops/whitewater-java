@@ -205,7 +205,7 @@ class SubscribeLoadTest {
                 });
         assertTrue(delivered.await(5, TimeUnit.SECONDS), "handler receives the page");
         // The ack posts after the handler returns — wait for it before close.
-        for (int i = 0; i < 100 && !paths.contains("/v1/readers/ack"); i++) {
+        for (int i = 0; i < 100 && ackedCursor() == null; i++) {
             Thread.sleep(50);
         }
         sub.close();
@@ -214,12 +214,22 @@ class SubscribeLoadTest {
         long wclCalls = paths.stream().filter(p -> p.equals("/v1/admin/wcl")).count();
         assertEquals(1, wclCalls, "reader auto-provisioned once");
         assertTrue(paths.contains("/v1/readers/open"));
-        assertTrue(paths.stream().anyMatch(p -> p.equals("/v1/readers/ack")),
-                "delivered cursor acked after handling");
+        assertEquals("d1", ackedCursor(), "delivered cursor acked after handling");
         assertTrue(paths.contains("/v1/readers/close"), "session released on close");
-        JsonNode ack = Transport.json().readTree(
-                bodies.get(paths.indexOf("/v1/readers/ack")));
-        assertEquals("d1", ack.get("cursor").asText());
+    }
+
+    /** The cursor committed by an explicit ack or a piggybacked fetch ack. */
+    private String ackedCursor() throws java.io.IOException {
+        for (int i = 0; i < paths.size(); i++) {
+            JsonNode body = Transport.json().readTree(bodies.get(i));
+            if (paths.get(i).equals("/v1/readers/ack")) {
+                return body.get("cursor").asText();
+            }
+            if (paths.get(i).equals("/v1/readers/fetch") && body.hasNonNull("ack_cursor")) {
+                return body.get("ack_cursor").asText();
+            }
+        }
+        return null;
     }
 
     @Test
@@ -234,7 +244,7 @@ class SubscribeLoadTest {
             int status = 200;
             if (path.equals("/v1/admin/wcl")) {
                 status = 400;
-                response = "{\"error\": \"Reader hr.view already exists\"}";
+                response = "{\"error\": \"resource already exists: Reader hr.view\", \"code\": \"resource.exists\"}";
             } else if (path.equals("/v1/readers/open")) {
                 status = 400;
                 response = "{\"error\": \"stale session epoch\", \"code\": \"stale_epoch\"}";

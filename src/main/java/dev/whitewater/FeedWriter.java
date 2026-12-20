@@ -5,14 +5,23 @@ import dev.whitewater.model.AppendResult;
 import dev.whitewater.model.Codec;
 import dev.whitewater.model.FeedEvent;
 
+import java.nio.ByteBuffer;
 import java.time.Duration;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Deque;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BiConsumer;
@@ -36,8 +45,14 @@ import java.util.function.Consumer;
  * record's {@link AppendResult} once the commit lands, and a daemon
  * sender coalesces queued records into {@code append-batch} commits by
  * {@code linger}/{@code maxBatchRecords} so callers never think about
- * batching. {@link #append}/{@link #appendBatch} remain the manual
+ * batching. Up to {@code maxInFlight} commits run concurrently; records
+ * with the same Key never ride two in-flight commits, so per-Key order
+ * is preserved while distinct Keys pipeline. {@link #append}/{@link #appendBatch} remain the manual
  * forms for synchronous writes and explicit commit groups.
+ *
+ * <p>Every record gets its request identity when it is enqueued, so the
+ * sender's own retries after an ambiguous reply deduplicate instead of
+ * appending twice.
  *
  * <p>Retry an ambiguous append by repeating the same call after
  * {@link WhitewaterException.AmbiguousResult}/{@link WhitewaterException.Unavailable};
@@ -53,33 +68,57 @@ public final class FeedWriter<K, V> implements AutoCloseable {
     public static final Duration DEFAULT_LINGER = Duration.ofMillis(5);
     /** Default records-per-commit ceiling for {@link #write}. */
     public static final int DEFAULT_MAX_BATCH_RECORDS = 256;
+    /** Default concurrent commits for {@link #write}. */
+    public static final int DEFAULT_MAX_IN_FLIGHT = 4;
 
     private static final long RETRY_BACKOFF_MS = 100;
     private static final long CLOSE_JOIN_MS = 10_000;
 
-    private record Pending(Writer.Record record, CompletableFuture<AppendResult> future) {}
+    private record Pending(Writer.Record record, CompletableFuture<AppendResult> future) {
+        ByteBuffer key() {
+            byte[] key = record.key();
+            return ByteBuffer.wrap(key == null ? new byte[0] : key);
+        }
+    }
+
+    /** Wakes the sender for close; never delivered. */
+    private static final Pending CLOSE = new Pending(null, null);
 
     private final Writer writer;
     private final Codec<K> keyCodec;
     private final Codec<V> valueCodec;
     private final long lingerNs;
     private final int maxBatch;
+    private final int maxInFlight;
     private final BlockingQueue<Pending> pending = new LinkedBlockingQueue<>();
     private final Thread sender;
+    private final ExecutorService delivery;
+    /** Guards {@link #flyingKeys} and {@link #inFlight}. */
+    private final Object flight = new Object();
+    private final Map<ByteBuffer, Integer> flyingKeys = new HashMap<>();
+    private int inFlight;
     private volatile boolean closed;
 
     FeedWriter(Writer writer, Codec<K> keyCodec, Codec<V> valueCodec) {
-        this(writer, keyCodec, valueCodec, DEFAULT_LINGER, DEFAULT_MAX_BATCH_RECORDS);
+        this(writer, keyCodec, valueCodec, DEFAULT_LINGER, DEFAULT_MAX_BATCH_RECORDS,
+                DEFAULT_MAX_IN_FLIGHT);
     }
 
     FeedWriter(Writer writer, Codec<K> keyCodec, Codec<V> valueCodec,
-               Duration linger, int maxBatchRecords) {
+               Duration linger, int maxBatchRecords, int maxInFlight) {
         this.writer = Objects.requireNonNull(writer);
         this.keyCodec = Objects.requireNonNull(keyCodec, "keyCodec");
         this.valueCodec = Objects.requireNonNull(valueCodec, "valueCodec");
         this.lingerNs = Math.max(0, Objects.requireNonNull(linger, "linger").toNanos());
         this.maxBatch = maxBatchRecords;
-        this.sender = new Thread(this::run, "whitewater-writer-" + writer.writer());
+        this.maxInFlight = Math.max(1, maxInFlight);
+        String name = "whitewater-writer-" + writer.writer();
+        this.delivery = Executors.newFixedThreadPool(this.maxInFlight, task -> {
+            Thread thread = new Thread(task, name + "-commit");
+            thread.setDaemon(true);
+            return thread;
+        });
+        this.sender = new Thread(this::run, name);
         this.sender.setDaemon(true);
         this.sender.start();
     }
@@ -113,6 +152,11 @@ public final class FeedWriter<K, V> implements AutoCloseable {
     /** Records queued for delivery by the next coalesced commit. */
     public int pending() {
         return pending.size();
+    }
+
+    /** Concurrent commits this writer may hold. */
+    public int maxInFlight() {
+        return maxInFlight;
     }
 
     // ---- the pipelined produce path --------------------------------------
@@ -209,39 +253,46 @@ public final class FeedWriter<K, V> implements AutoCloseable {
         return CompletableFuture.supplyAsync(() -> append(key, value), writer.executor());
     }
 
-    /** Flush queued {@link #write}s and stop the sender thread. */
+    /** Flush queued {@link #write}s, wait for in-flight commits, and stop. */
     @Override
     public void close() {
+        if (closed) {
+            return;
+        }
         closed = true;
-        sender.interrupt();
+        pending.add(CLOSE);
         try {
             sender.join(CLOSE_JOIN_MS);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         }
         if (sender.isAlive()) {
-            var stuck = new IllegalStateException("writer closed before delivery");
-            Pending p;
-            while ((p = pending.poll()) != null) {
-                p.future().completeExceptionally(stuck);
-            }
+            sender.interrupt();
         }
+        delivery.shutdown();
     }
 
     // ---- sender ----------------------------------------------------------
 
     private void run() {
-        var batch = new ArrayList<Pending>(maxBatch);
-        while (true) {
-            try {
-                Pending first = closed ? pending.poll() : pending.take();
-                if (first == null) {
-                    return;         // closed and drained
+        Deque<Pending> queue = new ArrayDeque<>();
+        boolean closing = false;
+        try {
+            while (true) {
+                if (queue.isEmpty()) {
+                    if (closing) {
+                        break;
+                    }
+                    Pending first = pending.take();
+                    if (first == CLOSE) {
+                        closing = true;
+                        continue;
+                    }
+                    queue.add(first);
                 }
-                batch.add(first);
-                pending.drainTo(batch, maxBatch - 1);
+                closing |= drainInto(queue);
                 long deadline = System.nanoTime() + lingerNs;
-                while (!closed && batch.size() < maxBatch) {
+                while (!closing && queue.size() < maxBatch) {
                     long remain = deadline - System.nanoTime();
                     if (remain <= 0) {
                         break;
@@ -250,24 +301,93 @@ public final class FeedWriter<K, V> implements AutoCloseable {
                     if (next == null) {
                         break;
                     }
-                    batch.add(next);
+                    if (next == CLOSE) {
+                        closing = true;
+                        break;
+                    }
+                    queue.add(next);
+                    closing |= drainInto(queue);
                 }
-                deliver(batch);
-                batch.clear();
-            } catch (InterruptedException wake) {
-                // The flag is already consumed; clear any second pending
-                // interrupt so the flush's HTTP call doesn't die on it.
-                Thread.interrupted();
-                pending.drainTo(batch);
-                if (!batch.isEmpty()) {
-                    deliver(batch);
-                    batch.clear();
+                dispatchOne(queue);
+            }
+            synchronized (flight) {
+                while (inFlight > 0) {
+                    flight.wait();
                 }
-                if (closed) {
-                    return;
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } finally {
+            var stuck = new IllegalStateException("writer closed before delivery");
+            queue.forEach(p -> p.future().completeExceptionally(stuck));
+            Pending p;
+            while ((p = pending.poll()) != null) {
+                if (p != CLOSE) {
+                    p.future().completeExceptionally(stuck);
                 }
             }
         }
+    }
+
+    private boolean drainInto(Deque<Pending> queue) {
+        var drained = new ArrayList<Pending>();
+        pending.drainTo(drained);
+        boolean sawClose = false;
+        for (Pending p : drained) {
+            if (p == CLOSE) {
+                sawClose = true;
+            } else {
+                queue.add(p);
+            }
+        }
+        return sawClose;
+    }
+
+    /**
+     * Claim one commit's worth of records whose Keys are not already in
+     * flight and hand it to a delivery thread. A record whose Key is
+     * busy blocks every later record with that Key (no overtaking);
+     * when everything scanned is blocked, wait for a commit to finish.
+     */
+    private void dispatchOne(Deque<Pending> queue) throws InterruptedException {
+        List<Pending> batch = new ArrayList<>(Math.min(maxBatch, queue.size()));
+        Set<ByteBuffer> claimed = new HashSet<>();
+        synchronized (flight) {
+            while (inFlight >= maxInFlight) {
+                flight.wait();
+            }
+            Set<ByteBuffer> skipped = new HashSet<>();
+            int lookahead = maxBatch * 8;
+            Iterator<Pending> it = queue.iterator();
+            for (int scanned = 0; it.hasNext() && batch.size() < maxBatch && scanned < lookahead; scanned++) {
+                Pending p = it.next();
+                ByteBuffer key = p.key();
+                if (!skipped.contains(key) && (claimed.contains(key) || !flyingKeys.containsKey(key))) {
+                    claimed.add(key);
+                    batch.add(p);
+                    it.remove();
+                } else {
+                    skipped.add(key);
+                }
+            }
+            if (batch.isEmpty()) {
+                flight.wait(50);
+                return;
+            }
+            claimed.forEach(key -> flyingKeys.merge(key, 1, Integer::sum));
+            inFlight++;
+        }
+        delivery.execute(() -> {
+            try {
+                deliver(batch);
+            } finally {
+                synchronized (flight) {
+                    claimed.forEach(key -> flyingKeys.computeIfPresent(key, (k, n) -> n == 1 ? null : n - 1));
+                    inFlight--;
+                    flight.notifyAll();
+                }
+            }
+        });
     }
 
     private void deliver(List<Pending> batch) {
@@ -335,7 +455,7 @@ public final class FeedWriter<K, V> implements AutoCloseable {
             writer.transport().schemaRegistry().validateResourceWrite(feed, keyBytes, valBytes);
         }
         return new Writer.Record(
-                event.requestId(),
+                event.requestId() == null ? UUID.randomUUID() : event.requestId(),
                 keyBytes,
                 valBytes,
                 event.eventTimeNs(),

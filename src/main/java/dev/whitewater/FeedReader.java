@@ -70,6 +70,19 @@ public final class FeedReader<K, V> implements AutoCloseable {
     }
 
     /**
+     * Acknowledge the previous page (once fully processed) and fetch the
+     * next, decoded — one round trip per page instead of fetch + ack.
+     */
+    public FeedReaderPage<K, V> fetchAndAck() {
+        return decode(reader.fetchAndAck());
+    }
+
+    /** {@link #fetchAndAck()} with an explicit page limit. */
+    public FeedReaderPage<K, V> fetchAndAck(Integer limit) {
+        return decode(reader.fetchAndAck(limit));
+    }
+
+    /**
      * Durably commit the last fetched page's delivered Cursor. Call after
      * processing a page; anything unacknowledged may replay.
      */
@@ -111,7 +124,9 @@ public final class FeedReader<K, V> implements AutoCloseable {
         while (!closed) {
             FeedReaderPage<K, V> page;
             try {
-                page = fetch();
+                // The previous page was fully handled (or this is the first
+                // fetch), so its ack rides this request.
+                page = fetchAndAck();
             } catch (RuntimeException e) {
                 if (closed) {
                     return;
@@ -137,7 +152,6 @@ public final class FeedReader<K, V> implements AutoCloseable {
             if (stop || closed) {
                 return;                     // page left unacked → replays
             }
-            ack();
         }
     }
 

@@ -1,5 +1,6 @@
 package dev.whitewater;
 
+import dev.whitewater.model.Cursor;
 import dev.whitewater.model.FeedRecord;
 import dev.whitewater.model.ReaderStart;
 
@@ -23,7 +24,7 @@ import java.util.function.Consumer;
  */
 public final class Subscription implements AutoCloseable {
 
-    static final int DEFAULT_CAPACITY = 128;
+    static final int DEFAULT_CAPACITY = Reader.DEFAULT_MAX_PAGE_SIZE;
 
     private static final long EMPTY_POLL_MS = 250;
     private static final long RETRY_MS = 1_000;
@@ -87,15 +88,17 @@ public final class Subscription implements AutoCloseable {
             if (session == null) {
                 return;         // stopped while waiting to open
             }
+            // A handled page's ack rides the next fetch (one round trip per
+            // page); a stop flushes it so handled work is never replayed.
+            Cursor pendingAck = null;
             try {
                 while (running) {
                     try {
-                        var page = reader.fetch(session, capacity);
+                        var page = reader.fetchAndAck(session, capacity, pendingAck);
+                        pendingAck = null;
                         if (!page.records().isEmpty()) {
                             onRecords.accept(page.records());
-                            if (page.deliveredCursor() != null) {
-                                session = reader.ack(session, page.deliveredCursor());
-                            }
+                            pendingAck = page.deliveredCursor();
                         } else {
                             sleep(EMPTY_POLL_MS);
                         }
@@ -110,6 +113,13 @@ public final class Subscription implements AutoCloseable {
                 // close() interrupts this thread; the interrupt flag must be
                 // clear or the release call aborts before it reaches the wire.
                 Thread.interrupted();
+                if (pendingAck != null) {
+                    try {
+                        session = reader.ack(session, pendingAck);
+                    } catch (WhitewaterException ignored) {
+                        // Unacked handled work replays — at-least-once.
+                    }
+                }
                 try {
                     reader.close(session);
                 } catch (WhitewaterException ignored) {
@@ -151,8 +161,8 @@ public final class Subscription implements AutoCloseable {
             WhitewaterClient client, String readerName, String feed, ReaderStart start) {
         try {
             client.createReader(readerName, feed, start);
-        } catch (WhitewaterException.Refused | WhitewaterException.Unavailable e) {
-            if (!String.valueOf(e.getMessage()).contains("exists")) {
+        } catch (WhitewaterException e) {
+            if (!e.isAlreadyExists()) {
                 throw e;
             }
         }

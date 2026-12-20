@@ -80,7 +80,7 @@ public final class Writer {
     private volatile long routeEpoch;
     private volatile List<RouteEntry> routeEntries = List.of();
     private boolean compression;
-    private boolean binaryAppends;
+    private boolean binaryAppends = true;
 
     Writer(Transport transport, Executor executor, String writer) {
         this.transport = transport;
@@ -152,13 +152,12 @@ public final class Writer {
         if (!arr.isArray() || arr.isEmpty()) {
             return;
         }
-        List<java.net.URI> eps = transport.endpoints();
         var list = new java.util.ArrayList<RouteEntry>(arr.size());
         for (JsonNode item : arr) {
             JsonNode endNode = item.path("end_exclusive");
             byte[] endBytes = endNode.isTextual() ? parseHex16(endNode.asText()) : null;
             String owner = item.path("owner").asText("");
-            list.add(new RouteEntry(endBytes, mapOwnerUri(owner, eps)));
+            list.add(new RouteEntry(endBytes, transport.endpointForNode(owner)));
         }
         this.routeEpoch = nextEpoch;
         this.routeEntries = List.copyOf(list);
@@ -173,19 +172,6 @@ public final class Writer {
             out[i] = (byte) Integer.parseInt(hex.substring(i * 2, i * 2 + 2), 16);
         }
         return out;
-    }
-
-    private static java.net.URI mapOwnerUri(String owner, List<java.net.URI> eps) {
-        if (owner != null && !eps.isEmpty()) {
-            for (int i = 0; i < eps.size(); i++) {
-                String num = String.valueOf(i + 1);
-                if (owner.endsWith("node" + num) || owner.endsWith("-" + num)) {
-                    return eps.get(i);
-                }
-            }
-            return eps.get(0);
-        }
-        return null;
     }
 
     private static int selectRouteIndex(List<RouteEntry> routes, byte[] key) {
@@ -225,9 +211,15 @@ public final class Writer {
         return this;
     }
 
-    /** Opt into binary FSA1 append frames on appendBatch. */
+    /** Binary FSA1 append frames — the default. */
     public Writer binaryAppends() {
         this.binaryAppends = true;
+        return this;
+    }
+
+    /** Send appends as JSON + base64 instead of binary frames. */
+    public Writer jsonAppends() {
+        this.binaryAppends = false;
         return this;
     }
 
@@ -266,7 +258,8 @@ public final class Writer {
         ensureOpen();
         List<RouteEntry> routes = this.routeEntries;
         long cachedEpoch = this.routeEpoch;
-        if (routes.size() > 1 && records.size() > 1) {
+        boolean ownerDirect = routes.stream().anyMatch(route -> route.ownerUri() != null);
+        if (ownerDirect && routes.size() > 1 && records.size() > 1) {
             List<List<Integer>> idxBuckets = new java.util.ArrayList<>(routes.size());
             List<List<Record>> recBuckets = new java.util.ArrayList<>(routes.size());
             for (int i = 0; i < routes.size(); i++) {
@@ -310,13 +303,16 @@ public final class Writer {
         if (binaryAppends) {
             byte[] page = Wire.encodeAppendPage(writer, sessionEpoch, compression, records);
             java.net.URI target = ownerTarget != null ? ownerTarget : transport.nextEndpoint();
+            Transport.BinaryReply reply;
             try {
-                return Wire.decodeBatchResult(transport.postBinaryFrames(target, "/v1/writers/append-batch", page));
+                reply = transport.postBinaryFramesReply(target, "/v1/writers/append-batch", page);
             } catch (WhitewaterException.Unavailable e) {
                 java.net.URI fallback = transport.nextEndpoint();
                 this.pinnedEndpoint = fallback;
-                return Wire.decodeBatchResult(transport.postBinaryFrames(fallback, "/v1/writers/append-batch", page));
+                reply = transport.postBinaryFramesReply(fallback, "/v1/writers/append-batch", page);
             }
+            refreshRoutesIfMoved(reply.routeEpoch(), cachedEpoch);
+            return Wire.decodeBatchResult(reply.body());
         }
         var array = Transport.json().createArrayNode();
         for (Record record : records) {
@@ -343,13 +339,19 @@ public final class Writer {
         List<AppendResult> results = new java.util.ArrayList<>(response.path("results").size());
         response.path("results").forEach(node -> results.add(Wire.appendResult(node)));
         ServerFeedback fb = Wire.feedback(response.path("feedback"));
-        if (fb != null && fb.routeEpoch() > 0 && cachedEpoch > 0 && fb.routeEpoch() != cachedEpoch) {
+        refreshRoutesIfMoved(fb == null ? 0 : fb.routeEpoch(), cachedEpoch);
+        return new BatchResult(List.copyOf(results), fb);
+    }
+
+    /** A reply naming a different route epoch means a split, merge or owner move. */
+    private void refreshRoutesIfMoved(long replyEpoch, long cachedEpoch) {
+        if (replyEpoch > 0 && cachedEpoch > 0 && replyEpoch != cachedEpoch && replyEpoch != routeEpoch) {
             try {
                 refreshRoutes();
-            } catch (RuntimeException ignored) {
+            } catch (RuntimeException stale) {
+                // Keep the old table: a stale owner still forwards correctly.
             }
         }
-        return new BatchResult(List.copyOf(results), fb);
     }
 
     public CompletableFuture<AppendResult> appendAsync(byte[] key, byte[] payload) {

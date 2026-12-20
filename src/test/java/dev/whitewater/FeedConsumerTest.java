@@ -94,6 +94,9 @@ class FeedConsumerTest {
             }
             case "/v1/readers/fetch" -> {
                 int call = fetchCalls.incrementAndGet();
+                if (body.contains("\"ack_cursor\":\"d1\"")) {
+                    pageAcked = true;       // the server's piggybacked-ack contract
+                }
                 if (killFirstSession && call == 2) {
                     status = 409;
                     yield """
@@ -207,7 +210,7 @@ class FeedConsumerTest {
         var second = delivered.poll();
         assertEquals("user-2", second.key());
         assertTrue(bodies.stream().anyMatch(b -> b.contains("\"cursor\":\"d1\"")
-                || b.contains("\"cursor\": \"d1\"")),
+                || b.contains("\"cursor\": \"d1\"") || b.contains("\"ack_cursor\":\"d1\"")),
                 "page delivered cursor must be acked");
         assertFalse(thread.isAlive());
     }

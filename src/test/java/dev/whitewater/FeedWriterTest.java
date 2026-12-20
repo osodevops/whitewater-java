@@ -81,8 +81,9 @@ class FeedWriterTest {
         }
         assertEquals(10, riverbed.feedSize("orders.events"));
         int served = riverbed.requests() - before;
-        assertTrue(served <= 5,
-                "10 writes should ride a handful of commits (declare + open + batch), saw " + served);
+        assertTrue(served <= 6,
+                "10 writes should ride a handful of requests (declare + open + one-time /health identity "
+                        + "probe + batch), saw " + served);
     }
 
     @Test
@@ -176,6 +177,47 @@ class FeedWriterTest {
             var page = reader.fetch();
             assertEquals(1, page.records().size());
             assertEquals("order-7", page.records().get(0).key());
+        }
+    }
+
+    @Test
+    void ambiguousBatchRetryReusesRequestIdentitiesSoNothingDuplicates() throws Exception {
+        riverbed.commitThenFailNextAppendBatches(1);
+        try (var writer = writer()) {
+            var futures = new ArrayList<CompletableFuture<AppendResult>>();
+            for (int i = 0; i < 5; i++) {
+                futures.add(writer.write("k-" + i, "v-" + i));
+            }
+            for (var f : futures) {
+                assertNotNull(f.get(10, TimeUnit.SECONDS));
+            }
+        }
+        assertEquals(5, riverbed.feedSize("orders.events"),
+                "the retry after an ambiguous reply must dedup, not re-append");
+    }
+
+    @Test
+    void pipelinedCommitsKeepPerKeyOrder() throws Exception {
+        var shop = orders();
+        try (var writer = shop.createWriter(feed()).writerId("ordered")
+                .maxBatchRecords(3).maxInFlight(4).linger(Duration.ZERO).open()) {
+            assertEquals(4, writer.maxInFlight());
+            var futures = new ArrayList<CompletableFuture<AppendResult>>();
+            for (int i = 0; i < 120; i++) {
+                futures.add(writer.write("key-" + (i % 3), String.valueOf(i)));
+            }
+            for (var f : futures) {
+                assertNotNull(f.get(10, TimeUnit.SECONDS));
+            }
+        }
+        var page = feed().fetch(null, 1000);
+        assertEquals(120, page.records().size());
+        int[] last = {-1, -1, -1};
+        for (var m : page.records()) {
+            int key = m.key().charAt(m.key().length() - 1) - '0';
+            int seq = Integer.parseInt(m.value());
+            assertTrue(seq > last[key], "key-" + key + " reordered: " + seq + " after " + last[key]);
+            last[key] = seq;
         }
     }
 }

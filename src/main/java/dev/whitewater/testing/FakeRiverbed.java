@@ -97,6 +97,11 @@ public final class FakeRiverbed implements AutoCloseable {
     private long revision;
     private long cursorSeq;
     private int requests;
+    private int ambiguousAppendBatches;
+    private int binaryAppendBatches;
+    private long routeEpoch = 1;
+    private static final String FRAMES = "application/vnd.whitewater.frames";
+    private static final String NODE_IDENTITY = "fake-0";
 
     private static final class Rec {
         String feed;
@@ -282,6 +287,40 @@ public final class FakeRiverbed implements AutoCloseable {
         }
     }
 
+    /**
+     * Fault injection: the next {@code count} {@code append-batch} calls
+     * commit their records and then answer 503 — the ambiguous outcome a
+     * client must retry with identical request identities to avoid
+     * duplicates.
+     */
+    public void commitThenFailNextAppendBatches(int count) {
+        synchronized (lock) {
+            ambiguousAppendBatches = count;
+        }
+    }
+
+    /** {@code append-batch} calls that arrived as binary FSA1 frames. */
+    public int binaryAppendBatches() {
+        synchronized (lock) {
+            return binaryAppendBatches;
+        }
+    }
+
+    /** The page capacity the named Reader's current session opened with, or -1. */
+    public int readerCapacity(String reader) {
+        synchronized (lock) {
+            Reader r = readers.get(reader);
+            return r == null ? -1 : r.capacity;
+        }
+    }
+
+    /** Simulate a split, merge or owner move: replies advertise a newer route epoch. */
+    public void moveRanges() {
+        synchronized (lock) {
+            routeEpoch++;
+        }
+    }
+
     /** Total requests the fake has served (for wiring assertions). */
     public int requests() {
         synchronized (lock) {
@@ -300,24 +339,39 @@ public final class FakeRiverbed implements AutoCloseable {
     private void handle(HttpExchange exchange) throws IOException {
         String path = exchange.getRequestURI().getPath();
         Map<String, String> query = query(exchange.getRequestURI().getRawQuery());
+        String contentType = exchange.getRequestHeaders().getFirst("content-type");
+        String accept = exchange.getRequestHeaders().getFirst("accept");
+        boolean framesIn = contentType != null && contentType.startsWith(FRAMES);
+        boolean appendBatch = path.equals("/v1/writers/append-batch");
         JsonNode body;
         try {
             byte[] bytes = exchange.getRequestBody().readAllBytes();
-            body = bytes.length == 0 ? null : Transport.json().readTree(bytes);
-        } catch (IOException e) {
+            body = framesIn ? decodeAppendFrames(bytes)
+                    : bytes.length == 0 ? null : Transport.json().readTree(bytes);
+        } catch (IOException | RuntimeException e) {
             body = null;
         }
         Reply reply;
+        long epoch;
         synchronized (lock) {
             requests++;
+            if (framesIn && appendBatch) {
+                binaryAppendBatches++;
+            }
             try {
                 reply = route(exchange.getRequestMethod(), path, query, body);
             } catch (RuntimeException e) {
                 reply = error(500, null, "fake failure: " + e.getMessage());
             }
+            epoch = routeEpoch;
         }
-        byte[] out = Transport.json().writeValueAsBytes(reply.body);
-        exchange.getResponseHeaders().set("content-type", "application/json");
+        boolean framesOut = appendBatch && reply.status / 100 == 2
+                && accept != null && accept.contains(FRAMES);
+        byte[] out = framesOut ? encodeBatchFrames(reply.body) : Transport.json().writeValueAsBytes(reply.body);
+        exchange.getResponseHeaders().set("content-type", framesOut ? FRAMES : "application/json");
+        if (appendBatch) {
+            exchange.getResponseHeaders().set("x-whitewater-route-epoch", Long.toString(epoch));
+        }
         exchange.sendResponseHeaders(reply.status, out.length);
         exchange.getResponseBody().write(out);
         exchange.close();
@@ -339,6 +393,9 @@ public final class FakeRiverbed implements AutoCloseable {
             }
             case "POST /v1/writers/append-batch" -> {
                 return appendBatch(body);
+            }
+            case "POST /v1/writers/routes" -> {
+                return ok(routes());
             }
             case "POST /v1/feeds/append" -> {
                 return feedAppend(body);
@@ -479,6 +536,7 @@ public final class FakeRiverbed implements AutoCloseable {
         ObjectNode node = obj()
                 .put("status", "ok")
                 .put("node_id", "fake-0")
+                .put("storage_node_id", NODE_IDENTITY)
                 .put("members", 3);
         node.putObject("protocol").put("major", 1).put("minor", 0);
         node.putObject("limits")
@@ -761,8 +819,10 @@ public final class FakeRiverbed implements AutoCloseable {
     private JsonNode typedCommand(String name, JsonNode command) {
         ObjectNode data = obj();
         switch (name) {
-            case "open_writer_session" -> data.put("session_epoch",
-                    openWriterSession(command.path("writer").asText()));
+            case "open_writer_session" -> {
+                data.put("session_epoch", openWriterSession(command.path("writer").asText()));
+                data.setAll(routes());
+            }
             case "revoke_writer_session" -> {
                 WriterSession s = writers.get(command.path("writer").asText());
                 if (s != null && s.epoch == command.path("session_epoch").asLong()) {
@@ -977,6 +1037,98 @@ public final class FakeRiverbed implements AutoCloseable {
         return ok(appendResult(saved, false));
     }
 
+    /** One range owned by this fake Node; the epoch advances on {@link #moveRanges()}. */
+    private ObjectNode routes() {
+        ObjectNode node = obj().put("route_epoch", routeEpoch);
+        node.putArray("range_routes").addObject()
+                .put("start", "00000000000000000000000000000000")
+                .putNull("end_exclusive")
+                .put("owner", NODE_IDENTITY);
+        return node;
+    }
+
+    /** Decode an FSA1 {@code append-batch} page into the JSON request shape. */
+    private static JsonNode decodeAppendFrames(byte[] bytes) {
+        java.nio.ByteBuffer page = java.nio.ByteBuffer.wrap(bytes);
+        int count = page.getInt();
+        ObjectNode request = obj();
+        ArrayNode records = request.putArray("records");
+        var b64 = java.util.Base64.getEncoder();
+        for (int i = 0; i < count; i++) {
+            int bodyLen = page.getInt();
+            int bodyStart = page.position();
+            java.util.zip.CRC32 crc = new java.util.zip.CRC32();
+            crc.update(bytes, bodyStart, bodyLen);
+            byte[] magic = new byte[4];
+            page.get(magic);
+            if (!"FSA1".equals(new String(magic, StandardCharsets.US_ASCII))) {
+                throw new IllegalArgumentException("not an FSA1 frame");
+            }
+            byte[] writer = new byte[Short.toUnsignedInt(page.getShort())];
+            page.get(writer);
+            UUID requestId = new UUID(page.getLong(), page.getLong());
+            long epoch = page.getLong();
+            int flags = page.get();
+            ObjectNode record = records.addObject()
+                    .put("request_id", requestId.toString())
+                    .put("writer", new String(writer, StandardCharsets.UTF_8))
+                    .put("session_epoch", epoch);
+            if ((flags & 1) != 0) {
+                record.put("event_time_ns", Long.toString(page.getLong()));
+            }
+            byte[] key = new byte[page.getInt()];
+            page.get(key);
+            byte[] payload = new byte[page.getInt()];
+            page.get(payload);
+            record.put("key_base64", b64.encodeToString(key));
+            record.put("payload_base64", b64.encodeToString(payload));
+            ObjectNode meta = record.putObject("metadata_base64");
+            int metaCount = Short.toUnsignedInt(page.getShort());
+            for (int m = 0; m < metaCount; m++) {
+                byte[] name = new byte[Short.toUnsignedInt(page.getShort())];
+                byte[] value = new byte[page.getInt()];
+                page.get(name);
+                page.get(value);
+                meta.put(new String(name, StandardCharsets.UTF_8), b64.encodeToString(value));
+            }
+            if (page.position() != bodyStart + bodyLen || page.getInt() != (int) crc.getValue()) {
+                throw new IllegalArgumentException("corrupt FSA1 frame");
+            }
+        }
+        return request;
+    }
+
+    /** Encode a JSON {@code append-batch} reply as the FSB1 binary reply. */
+    private static byte[] encodeBatchFrames(JsonNode reply) {
+        JsonNode results = reply.path("results");
+        JsonNode feedback = reply.path("feedback");
+        var out = new java.io.ByteArrayOutputStream();
+        var data = new java.io.DataOutputStream(out);
+        try {
+            data.writeBytes("FSB1");
+            data.writeInt(results.size());
+            data.writeInt(feedback.path("recommended_batch_count").asInt());
+            data.writeInt(feedback.path("recommended_batch_bytes").asInt());
+            data.writeDouble(feedback.path("pressure").asDouble());
+            data.writeLong(feedback.path("retry_after_ms").asLong());
+            data.writeLong(feedback.path("max_frame_bytes").asLong());
+            data.writeByte(feedback.path("hot_key").asBoolean() ? 1 : 0);
+            for (JsonNode result : results) {
+                UUID messageId = UUID.fromString(result.path("message_id").asText());
+                data.writeLong(messageId.getMostSignificantBits());
+                data.writeLong(messageId.getLeastSignificantBits());
+                data.writeByte(result.path("deduplicated").asBoolean() ? 1 : 0);
+                data.writeByte(result.path("feedback").path("hot_key").asBoolean() ? 1 : 0);
+                byte[] cursor = result.path("cursor").asText().getBytes(StandardCharsets.UTF_8);
+                data.writeShort(cursor.length);
+                data.write(cursor);
+            }
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+        return out.toByteArray();
+    }
+
     private Reply appendBatch(JsonNode body) {
         JsonNode records = body == null ? null : body.path("records");
         ArrayNode results = obj().putArray("results");
@@ -992,6 +1144,10 @@ public final class FakeRiverbed implements AutoCloseable {
         ObjectNode node = obj();
         node.set("results", results);
         node.set("feedback", feedback());
+        if (ambiguousAppendBatches > 0) {
+            ambiguousAppendBatches--;
+            return error(503, null, "injected: committed but the reply was lost");
+        }
         return ok(node);
     }
 
@@ -1145,6 +1301,19 @@ public final class FakeRiverbed implements AutoCloseable {
         Reply stale = readerFence(r, body);
         if (stale != null) {
             return stale;
+        }
+        String ackCursor = body.path("ack_cursor").asText(null);
+        if (ackCursor != null) {
+            // Piggybacked ack (the server contract): it must name the
+            // latest delivered Cursor; an already-acknowledged one is a no-op.
+            Rec acked = byCursor.get(ackCursor);
+            if (acked == null || !r.feed.equals(acked.feed) || acked.index + 1 != r.delivered) {
+                if (acked == null || acked.index + 1 != r.acked) {
+                    return error(400, null, "Reader acknowledgement must match the latest delivered Cursor");
+                }
+            } else {
+                r.acked = r.delivered;
+            }
         }
         List<Rec> recs = feeds.getOrDefault(r.feed, List.of());
         int limit = body.path("limit").isNumber()

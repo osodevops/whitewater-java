@@ -60,6 +60,25 @@ public final class ReaderSessionClient {
         return Wire.readerPage(transport.post("/v1/readers/fetch", body));
     }
 
+    /**
+     * Durably acknowledge {@code ackCursor} (the previous page's delivered
+     * cursor, once fully processed; null acks nothing) and fetch the next
+     * page in one round trip.
+     */
+    public ReaderPage fetchAndAck(ReaderSession session, Integer limit, Cursor ackCursor) {
+        var body = Transport.json().createObjectNode();
+        body.put("request_id", UUID.randomUUID().toString());
+        body.put("reader", reader);
+        body.put("session_epoch", session.sessionEpoch());
+        if (limit != null) {
+            body.put("limit", limit);
+        }
+        if (ackCursor != null) {
+            body.put("ack_cursor", ackCursor.value());
+        }
+        return Wire.readerPage(transport.post("/v1/readers/fetch", body));
+    }
+
     /** Durably commit progress at a page's delivered cursor. */
     public ReaderSession ack(ReaderSession session, Cursor deliveredCursor) {
         return ack(session, deliveredCursor, UUID.randomUUID());
