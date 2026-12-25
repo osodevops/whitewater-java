@@ -47,15 +47,52 @@ public final class Transport {
     }
 
     public Transport(List<URI> endpoints, String apiKey, Duration timeout) {
+        this(endpoints, apiKey, timeout, null);
+    }
+
+    public Transport(List<URI> endpoints, String apiKey, Duration timeout, String tlsCaPem) {
         if (endpoints.isEmpty()) {
             throw new IllegalArgumentException("at least one endpoint is required");
         }
         this.endpoints = List.copyOf(endpoints);
         this.apiKey = apiKey;
-        this.http = HttpClient.newBuilder()
+        HttpClient.Builder builder = HttpClient.newBuilder()
                 .version(HttpClient.Version.HTTP_1_1)
-                .connectTimeout(timeout)
-                .build();
+                .connectTimeout(timeout);
+        if (tlsCaPem != null && !tlsCaPem.isBlank()) {
+            builder.sslContext(buildSslContextFromPem(tlsCaPem));
+        }
+        this.http = builder.build();
+    }
+
+    public static javax.net.ssl.SSLContext buildSslContextFromPem(String pem) {
+        if (pem == null || pem.isBlank()) {
+            throw new IllegalArgumentException("TLS CA PEM must not be blank");
+        }
+        try {
+            var factory = java.security.cert.CertificateFactory.getInstance("X.509");
+            var certs = factory.generateCertificates(
+                    new java.io.ByteArrayInputStream(pem.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+            if (certs.isEmpty()) {
+                throw new IllegalArgumentException("TLS CA PEM contains no X.509 certificates");
+            }
+            var ks = java.security.KeyStore.getInstance(java.security.KeyStore.getDefaultType());
+            ks.load(null, null);
+            int idx = 0;
+            for (var cert : certs) {
+                ks.setCertificateEntry("whitewater-ca-" + (idx++), cert);
+            }
+            var tmf = javax.net.ssl.TrustManagerFactory.getInstance(
+                    javax.net.ssl.TrustManagerFactory.getDefaultAlgorithm());
+            tmf.init(ks);
+            var ctx = javax.net.ssl.SSLContext.getInstance("TLS");
+            ctx.init(null, tmf.getTrustManagers(), null);
+            return ctx;
+        } catch (IllegalArgumentException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new IllegalArgumentException("invalid TLS CA PEM: " + e.getMessage(), e);
+        }
     }
 
     private URI endpoint() {

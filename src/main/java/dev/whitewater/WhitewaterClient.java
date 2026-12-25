@@ -971,6 +971,7 @@ public final class WhitewaterClient implements AutoCloseable {
         private String apiKey;
         private Duration timeout = Duration.ofSeconds(10);
         private Executor executor = ForkJoinPool.commonPool();
+        private String tlsCaPem;
 
         public Builder endpoints(URI... endpoints) {
             this.endpoints = Arrays.asList(endpoints);
@@ -997,9 +998,28 @@ public final class WhitewaterClient implements AutoCloseable {
             return this;
         }
 
+        /** Trust additional PEM-encoded CA certificate(s) for HTTPS endpoints. */
+        public Builder tlsCaPem(String pem) {
+            if (pem == null || pem.isBlank()) {
+                throw new IllegalArgumentException("tlsCaPem must not be blank");
+            }
+            this.tlsCaPem = pem;
+            return this;
+        }
+
+        /** Load PEM-encoded CA certificate(s) from disk for HTTPS endpoints. */
+        public Builder tlsCaCertPath(java.nio.file.Path path) {
+            Objects.requireNonNull(path, "path is required");
+            try {
+                return tlsCaPem(java.nio.file.Files.readString(path, java.nio.charset.StandardCharsets.UTF_8));
+            } catch (java.io.IOException e) {
+                throw new IllegalArgumentException("failed to read TLS CA cert " + path + ": " + e.getMessage(), e);
+            }
+        }
+
         public WhitewaterClient build() {
             Objects.requireNonNull(apiKey, "apiKey is required");
-            return new WhitewaterClient(new Transport(endpoints, apiKey, timeout), executor);
+            return new WhitewaterClient(new Transport(endpoints, apiKey, timeout, tlsCaPem), executor);
         }
     }
 }
